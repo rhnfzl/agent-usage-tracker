@@ -44,8 +44,8 @@ def _command(text: str) -> tuple[str, str] | None:
         args = _COMMAND_ARGS.search(text)
         return (name.group(1).strip() if name else "", args.group(1) if args else "")
     if text.startswith("/"):
-        head, _, args = text.partition(" ")
-        return head.strip(), args
+        head, _, rest = text.partition(" ")
+        return head.strip(), rest
     return None
 
 

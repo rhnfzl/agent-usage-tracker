@@ -24,7 +24,7 @@ from collections import Counter
 from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Iterator, NamedTuple, TypedDict
+from typing import Any, Callable, Generator, Iterator, NamedTuple, TypedDict
 
 from ..config import Config
 from ..diagnostics import observe_client
@@ -109,7 +109,7 @@ def _zstd_command() -> list[str] | None:
     return [path, "-dc"] if path else None
 
 
-def _decompressed(path: str) -> Iterator[bytes]:
+def _decompressed(path: str) -> Generator[bytes, None, None]:
     """The lines of a compressed rollout, decompressed as they are read. OSError when the tool is
     missing or the archive cannot be decompressed, so the caller counts it unreadable."""
     cmd = _zstd_command()
@@ -128,7 +128,7 @@ def _decompressed(path: str) -> Iterator[bytes]:
         raise OSError(f"zstd could not decompress {path} (exit {code})")
 
 
-def _stream_lines(path: str) -> Iterator[bytes]:
+def _stream_lines(path: str) -> Generator[bytes, None, None]:
     """Lines of a rollout, plain or compressed."""
     if path.endswith(".zst"):
         yield from _decompressed(path)
@@ -171,7 +171,7 @@ def _archive_batches(paths: list[str], files: dict[str, Any], chunk_rows: ChunkR
         same = entry.get("ino") == st.st_ino and entry.get("csize") == st.st_size
         if same and entry.get("complete"):
             continue
-        cur: dict[str, Any] = copy.deepcopy(entry) if same else _fresh_state(st)
+        cur: dict[str, Any] = copy.deepcopy(entry) if same else dict(_fresh_state(st))
         cur["csize"], cur["complete"] = st.st_size, False
         start = safe_int(cur.get("off"))
         try:
