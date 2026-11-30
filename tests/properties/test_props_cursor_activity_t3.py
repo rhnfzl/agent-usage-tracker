@@ -841,11 +841,13 @@ def test_listed_browsers_never_fall_through_to_the_app_bundle_category(name, sty
 
 def _lookup_with_bundle(app: str, listed_dir: str, info: dict, home: str) -> str | None:
     """The bundle category of `app`, with mdfind stubbed to answer one bundle path."""
-    bundle = Path(listed_dir) / f"{app}.app"
+    # macOS paths use forward slashes, which is what the scan compares, on any host
+    home = Path(home).as_posix()
+    bundle = Path(Path(listed_dir).as_posix()) / f"{app}.app"
     (bundle / "Contents").mkdir(parents=True)
     with open(bundle / "Contents/Info.plist", "wb") as fh:
         plistlib.dump(info, fh)
-    answer = subprocess.CompletedProcess([], 0, stdout=f"{bundle}\n")
+    answer = subprocess.CompletedProcess([], 0, stdout=f"{bundle.as_posix()}\n")
     # the local app folders, with this example's home standing in for ~/Applications
     dirs = (*aw._MAC_APP_DIRS, f"{home}/Applications/")
     with (

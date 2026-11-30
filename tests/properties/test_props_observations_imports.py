@@ -297,6 +297,6 @@ def test_reference_scan_never_swallows_corrupted_records(template, legacy, pick,
         )
         spec["reference_result_ids"] = [report_id]
         study_id = create(store, spec)["study_id"]
-        store.path("cases", target).write_text(text)
+        store.path("cases", target).write_text(text, encoding="utf-8")
         with pytest.raises(AutError):
             assess(store, study_id)

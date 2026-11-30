@@ -805,7 +805,10 @@ def test_adopting_the_same_commit_again_on_a_later_day_records_nothing_new(
 
 
 @settings(max_examples=3)
-@given(name=st.text(alphabet="ab c'\"$", min_size=1, max_size=10).filter(lambda s: s.strip()))
+@given(
+    # a name every host accepts: no double quote (illegal on Windows), no edge whitespace
+    name=st.text(alphabet="ab c'$", min_size=1, max_size=10).filter(lambda s: s == s.strip())
+)
 def test_the_adopt_step_keeps_a_custom_store_root(name):
     """e7db209: the adopt step printed after an accept dropped `--root`, so a custom store's
     adopt ran against the default store. The step keeps the root, shell-quoted."""

@@ -470,10 +470,12 @@ def test_a_numeric_bind_address_names_its_server_without_a_lookup(octets, port):
     The seam is local_page.HTTPServer, the class the page starts, before and after the fix."""
     host = ".".join(str(octet) for octet in octets)
     no_bind = mock.patch.object(socketserver.TCPServer, "server_bind", lambda self: None)
+    # Windows refuses listen() on a socket that was never bound
+    no_listen = mock.patch.object(socketserver.TCPServer, "server_activate", lambda self: None)
     no_lookup = mock.patch.object(socket, "getfqdn", side_effect=AssertionError("name lookup"))
     no_reverse = mock.patch.object(socket, "gethostbyaddr",
                                    side_effect=AssertionError("name lookup"))
-    with no_bind, no_lookup, no_reverse:
+    with no_bind, no_listen, no_lookup, no_reverse:
         server = local_page.HTTPServer((host, port), _Handler)
         try:
             assert server.server_name == host and server.server_port == port

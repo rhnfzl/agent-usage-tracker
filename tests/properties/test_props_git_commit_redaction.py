@@ -679,12 +679,12 @@ def _fast_import(repo: Path, *commands: str) -> dict[str, str]:
     of each mark (":1" ...) the commands set."""
     with tempfile.TemporaryDirectory() as d:
         marks = Path(d) / "marks"
-        subprocess.run(
+        done = subprocess.run(
             ["git", "-C", str(repo), "fast-import", "--quiet", f"--export-marks={marks}"],
             input="".join(commands).encode(),
-            check=True,
             capture_output=True,
         )
+        assert done.returncode == 0, done.stderr.decode(errors="replace")
         return {
             mark: sha for mark, sha in (line.split() for line in marks.read_text().splitlines())
         }
@@ -694,11 +694,13 @@ def _ref(git_dir: Path, name: str, value: str) -> None:
     """A loose ref, as git stores one: a sha, or `ref: <name>` for a symbolic ref."""
     path = git_dir / name
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(value + "\n")
+    path.write_bytes(f"{value}\n".encode())     # LF on every host, as git writes it
 
 
 def _remote(git_dir: Path, name: str, url: str) -> None:
-    """The config `git remote add <name> <url>` writes, appended directly."""
+    """The config `git remote add <name> <url>` writes, appended directly. Git reads a backslash in
+    a config value as an escape, so a Windows path is written with forward slashes."""
+    url = url.replace("\\", "/")
     with (git_dir / "config").open("a") as fh:
         fh.write(
             f'[remote "{name}"]\n\turl = {url}\n\tfetch = +refs/heads/*:refs/remotes/{name}/*\n'
@@ -1214,7 +1216,7 @@ def freshest_pool(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, str]:
     origin, projects = root / "origin.git", root / "projects"
     _init(origin, bare=True)
     stale = projects / "aold"
-    base, _ = _clone_with_default(stale, str(origin), base_age=70)
+    base, _ = _clone_with_default(stale, origin.as_posix(), base_age=70)
     _publish_main(stale, origin, base)
     shutil.copytree(stale, projects / "zfresh")
     return root, base
@@ -1235,7 +1237,9 @@ def test_the_freshest_clone_decides_whatever_the_clone_order(
         origin, projects = root / "origin.git", root / "projects"
         for name in ("aold", "zfresh"):  # each clone's origin is this example's copy
             config = projects / name / ".git" / "config"
-            config.write_text(config.read_text().replace(str(pool / "origin.git"), str(origin)))
+            config.write_text(
+                config.read_text().replace((pool / "origin.git").as_posix(), origin.as_posix())
+            )
         stale, fresh = projects / "aold", projects / "zfresh"
         # The landed commit is on stale's main; fresh reads it through an alternate. Its revert is
         # written into fresh's main with the message `git revert` writes. Each clone's origin/main
@@ -1265,7 +1269,7 @@ def test_the_freshest_clone_decides_whatever_the_clone_order(
             ),
         )[":1"]
         _ref(fresh / ".git", "refs/remotes/origin/main", revert)
-        key = _keys().of(repo_identity(str(origin)))
+        key = _keys().of(repo_identity(origin.as_posix()))
         clones = og.find_clones([str(projects)], _keys())
         assert len(clones) == 2
         outs, _ = oc.evaluate(
