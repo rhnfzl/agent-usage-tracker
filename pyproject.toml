@@ -40,7 +40,7 @@ code = ["pydantic-monty>=1.6,<1.7"]
 semantic = ["torch>=2.8", "transformers>=4.57,<6"]
 
 # Run the suite: pip install -e '.[test]' && pytest -q
-test = ["pytest", "pytest-xdist==3.8.0"]
+test = ["pytest", "pytest-xdist==3.8.0", "hypothesis==6.170.26"]
 
 [project.urls]
 Homepage = "https://github.com/rhnfzl/agent-usage-tracker"

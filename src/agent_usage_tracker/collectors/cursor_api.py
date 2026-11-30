@@ -71,7 +71,7 @@ def _auth(cfg: Config) -> tuple[str, int] | None:
         try:
             team = json.loads(team_raw) if team_raw else {}
             team_id = int(team.get("teamId") or 0) if isinstance(team, dict) else 0
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):     # OverflowError: a teamId of 1e400
             team_id = 0
         cookie = f"WorkosCursorSessionToken={urllib.parse.quote(sub)}%3A%3A{token}"
         return cookie, team_id
