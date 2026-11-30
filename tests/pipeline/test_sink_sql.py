@@ -23,6 +23,8 @@ from decimal import Decimal
 from zoneinfo import ZoneInfo
 
 import pytest
+from hypothesis import assume, example, given, settings
+from hypothesis import strategies as st
 
 import agent_usage_tracker
 from agent_usage_tracker import (episode_store, git_days, improve_publish, inspector, outcomes,
@@ -31,6 +33,7 @@ from agent_usage_tracker.config import DEFAULT_LEDGER_TZ, AutError, Config
 from agent_usage_tracker.event import (ActivityEvent, EventSession, TimeInterval,
                                        UsageEvent)
 from agent_usage_tracker.label import run as label_run
+from agent_usage_tracker.label.context import AGENTS as CONTEXT_AGENTS
 from agent_usage_tracker.label.tasks import Source
 from agent_usage_tracker.sink import check_ledger_zone, connect, write_many
 from episode_readiness_model import Step, expected_watermarks, schedules
@@ -852,3 +855,230 @@ def test_legacy_price_rows_match_local_pricing_and_prefer_exact_alias(dsn):
         quote = price_usage(row, LEGACY_RATES)
         assert (quote.denominator, quote.priced, quote.denominator - quote.priced,
                 quote.known_cost) == fixed[row.event_id][:4]
+
+
+# Hypothesis properties for the sink SQL fixes below. Each uses its own event ids or machines and
+# removes them afterwards. The refresh job is global, so its properties count only their own rows.
+REFRESH_DATESTYLES = ("SQL, DMY", "SQL, MDY", "German, DMY", "Postgres, DMY")
+REFRESH_ZONES = ("Asia/Kolkata", "America/New_York", "Australia/Sydney", "Europe/Berlin")
+OLD_HISTORY = datetime(2001, 1, 3, 12, tzinfo=timezone.utc)   # its own chunk, compressed
+
+
+def _refresh_job() -> str:
+    lines = (SINK_STACK / "sql" / "refresh.sql").read_text(encoding="utf-8").splitlines()
+    return "\n".join(line for line in lines if not line.startswith("\\"))
+
+
+def _copy(event_id: str, ts: datetime, agent: str, tokens: int, machine: str) -> UsageEvent:
+    return UsageEvent(event_id=event_id, ts=ts.isoformat(), agent=agent, model="m", provider="p",
+                      input_tokens=tokens, total_tokens=tokens, machine=machine)
+
+
+def _delete_usage(dsn: str, pattern: str) -> None:
+    with connect(dsn) as conn:
+        conn.execute("DELETE FROM agents.usage_event WHERE event_id LIKE %s", (pattern,))
+        conn.commit()
+
+
+@settings(max_examples=10, deadline=None)
+@given(events=st.lists(st.lists(st.tuples(st.integers(0, 600), st.integers(0, 40)),
+                                min_size=2, max_size=4, unique_by=lambda copy: copy[0]),
+                       min_size=1, max_size=4))
+def test_dedup_view_keeps_one_complete_row_per_event_id(dsn, events):
+    """c70f54a: one row per event_id, the copy with the largest total_tokens (a tie goes to the
+    later ts). A re-logged message lands under several timestamps with cumulative counts, so each
+    smaller copy is a prefix of the complete one. c70f54a settled this in report.dedup_by_event;
+    the agents.usage_event_dedup view now carries the rule and must return only that row."""
+    prefix = f"dedup-{uuid.uuid4().hex}-"
+    rows, expected = [], {}
+    for g, copies in enumerate(events):
+        eid = f"{prefix}{g}"
+        rows += [_copy(eid, T0 + timedelta(seconds=off), "claude_code", tok, "m-dedup")
+                 for off, tok in copies]
+        best_off, best_tok = max(copies, key=lambda copy: (copy[1], copy[0]))
+        expected[eid] = (T0 + timedelta(seconds=best_off), best_tok)
+    try:
+        push.insert_pg(dsn, rows)
+        with connect(dsn) as conn:
+            got = conn.execute("SELECT event_id, ts, total_tokens FROM agents.usage_event_dedup "
+                               "WHERE event_id LIKE %s", (prefix + "%",)).fetchall()
+    finally:
+        _delete_usage(dsn, prefix + "%")
+    assert len(got) == len(expected)
+    assert {eid: (ts, total) for eid, ts, total in got} == expected
+
+
+@settings(max_examples=2, deadline=None)
+@example(datestyle="SQL, DMY", zone="Asia/Kolkata", first_us=1_234_567, gap=90, tokens=(3, 9))
+@given(datestyle=st.sampled_from(REFRESH_DATESTYLES), zone=st.sampled_from(REFRESH_ZONES),
+       first_us=st.integers(0, 10**12), gap=st.integers(1, 3600),
+       tokens=st.tuples(st.integers(0, 40), st.integers(0, 40)).filter(lambda t: t[0] != t[1]))
+def test_refresh_relog_delete_finds_its_copy_under_any_session_datestyle_and_zone(
+        dsn, datestyle, zone, first_us, gap, tokens):
+    """50aea14: the refresh writes a re-log's key as UTC ISO text. In a session whose DateStyle
+    and zone abbreviation Postgres reads back differently (IST is Israel for the input parser),
+    the key used to shift and the delete missed the copy, so both copies survived."""
+    eid = f"tz-{uuid.uuid4().hex}"
+    first = T0 + timedelta(microseconds=first_us)
+    second = first + timedelta(seconds=gap)
+    rows = [_copy(eid, first, "claude_code", tokens[0], "m-tz"),
+            _copy(eid, second, "claude_code", tokens[1], "m-tz")]
+    kept = max((tokens[0], first), (tokens[1], second))
+    try:
+        push.insert_pg(dsn, rows)
+        with connect(dsn) as conn:
+            conn.execute("SELECT set_config('DateStyle', %s, false), "
+                         "set_config('TimeZone', %s, false)", (datestyle, zone))
+            conn.execute(_refresh_job())
+            conn.commit()
+            # read back in ISO: psycopg itself cannot parse the session's DateStyle text
+            conn.execute("SELECT set_config('DateStyle', 'ISO, MDY', false), "
+                         "set_config('TimeZone', 'UTC', false)")
+            left = conn.execute("SELECT total_tokens, ts FROM agents.usage_event "
+                                "WHERE event_id = %s", (eid,)).fetchall()
+    finally:
+        _delete_usage(dsn, eid)
+    assert left == [kept]
+
+
+_RELOG_GROUP = st.tuples(
+    st.sampled_from(["claude_code", "codex"]), st.booleans(),
+    st.lists(st.tuples(st.integers(0, 3600), st.integers(0, 40)), min_size=2, max_size=3,
+             unique_by=lambda copy: copy[0]))
+
+
+@settings(max_examples=2, deadline=None)
+@example(groups=[("claude_code", False, [(0, 3), (1, 9)]), ("codex", True, [(0, 4), (5, 4)])])
+@given(groups=st.lists(_RELOG_GROUP, min_size=1, max_size=4))
+def test_refresh_deletes_only_single_machine_claude_code_relogs(dsn, groups):
+    """d19df08: the refresh deletes the copies of a Claude Code re-log that usage_event_dedup does
+    not keep, and nothing else. A duplicate from another agent, or from two machines, is left for
+    audit_daily to report, so it must survive the refresh."""
+    prefix = f"relog-{uuid.uuid4().hex}-"
+    rows, expected = [], []
+    for g, (agent, two_machines, copies) in enumerate(groups):
+        eid = f"{prefix}{g}"
+        machines = ("m-a", "m-b") if two_machines else ("m-a",)
+        rows += [_copy(eid, T0 + timedelta(seconds=off), agent, tok, machines[i % len(machines)])
+                 for i, (off, tok) in enumerate(copies)]
+        if agent == "claude_code" and not two_machines:
+            off, tok = max(copies, key=lambda copy: (copy[1], copy[0]))
+            expected.append((eid, T0 + timedelta(seconds=off), tok))
+        else:
+            expected += [(eid, T0 + timedelta(seconds=off), tok) for off, tok in copies]
+    try:
+        push.insert_pg(dsn, rows)
+        with connect(dsn) as conn:
+            conn.execute(_refresh_job())
+            conn.commit()
+            got = conn.execute("SELECT event_id, ts, total_tokens FROM agents.usage_event "
+                               "WHERE event_id LIKE %s", (prefix + "%",)).fetchall()
+    finally:
+        _delete_usage(dsn, prefix + "%")
+    assert sorted(got) == sorted(expected)
+
+
+@settings(max_examples=2, deadline=None)
+@given(relogs=st.lists(st.tuples(st.integers(0, 3600), st.integers(0, 40), st.integers(0, 40))
+                       .filter(lambda r: r[1] != r[2]), min_size=1, max_size=3))
+def test_refresh_relog_delete_fits_the_decompression_limit_on_compressed_history(dsn, relogs):
+    """e63d3bd: the refresh deletes each re-logged copy by its literal key, so it decompresses only
+    the batch holding that row. A joined DELETE decompressed whole compressed chunks of old history
+    and failed past timescaledb.max_tuples_decompressed_per_dml_transaction. Under that limit the
+    refresh must succeed, delete exactly the copies, and leave the 60 old rows alone."""
+    prefix = f"pold-{uuid.uuid4().hex}-"
+    old = [_copy(f"{prefix}old{i}", OLD_HISTORY + timedelta(seconds=i), "claude_code", 1, "m-old")
+           for i in range(60)]
+    rows, expected = list(old), []
+    for g, (off, low, high) in enumerate(relogs):
+        eid, first = f"{prefix}{g}", T0 + timedelta(seconds=off)
+        second = first + timedelta(seconds=1)
+        rows += [_copy(eid, first, "claude_code", low, "m-pold"),
+                 _copy(eid, second, "claude_code", high, "m-pold")]
+        expected.append((eid, second, high) if high > low else (eid, first, low))
+    try:
+        push.insert_pg(dsn, rows)
+        with connect(dsn) as conn:
+            conn.execute("SELECT compress_chunk(c, if_not_compressed => true) "
+                         "FROM show_chunks('agents.usage_event') c")
+            conn.commit()
+            conn.execute("SET timescaledb.max_tuples_decompressed_per_dml_transaction = 40")
+            conn.execute(_refresh_job())
+            conn.commit()
+            got = conn.execute("SELECT event_id, ts, total_tokens FROM agents.usage_event "
+                               "WHERE event_id LIKE %s", (prefix + "%",)).fetchall()
+    finally:
+        _delete_usage(dsn, prefix + "%")
+    old_left = [row for row in got if row[0].startswith(f"{prefix}old")]
+    assert len(old_left) == len(old) == 60
+    assert sorted(row for row in got if row not in old_left) == sorted(expected)
+
+
+def _watermark(scans: list[tuple[str, datetime, datetime, str]], sessions: list[str],
+               rebuilt: datetime, context: frozenset[str] | set[str]) -> datetime | None:
+    """The model of Source.episodes_ready for one machine: every observed source needs a successful
+    scan finished before the newest successful rebuild started; the watermark is the oldest of
+    those latest scans, and any source without one holds it at None."""
+    needed = {c for c, *_ in scans if c in context} | {a for a in sessions if a in context}
+    ready = []
+    for collector in needed:
+        covered = [start for c, start, finish, status in scans
+                   if c == collector and status == "ok" and finish <= rebuilt]
+        if not covered:
+            return None
+        ready.append(max(covered))
+    return min(ready, default=None)
+
+
+_SCAN = st.tuples(st.sampled_from(sorted(CONTEXT_AGENTS)), st.integers(0, 240),
+                  st.integers(0, 30), st.sampled_from(["ok", "ok", "error"]))
+_REBUILD = st.tuples(st.integers(0, 240), st.integers(0, 30),
+                     st.sampled_from(["ok", "ok", "error"]))
+
+
+@settings(max_examples=10, deadline=None)
+@given(scans=st.lists(_SCAN, max_size=8, unique_by=lambda s: (s[0], s[1] + s[2])),
+       rebuilds=st.lists(_REBUILD, min_size=1, max_size=3, unique_by=lambda r: r[0] + r[1]),
+       sessions=st.lists(st.sampled_from(sorted(CONTEXT_AGENTS)), max_size=3, unique=True))
+def test_episode_watermark_waits_for_each_source_scan_finished_before_the_rebuild_started(
+        dsn, scans, rebuilds, sessions):
+    """47d96d2: a scan that finishes while the sink's rebuild runs is not in that rebuild, so it
+    cannot move the watermark. Scans of this machine count only when finished before the newest
+    successful rebuild started, one per observed source, and a source with no such scan holds the
+    watermark (None). Another machine's scans never count. Teacher paths see Claude Code only."""
+    assume(any(status == "ok" for _, _, status in rebuilds))
+    base = datetime.now(timezone.utc) + timedelta(days=60)   # later than every other fixture row
+    machine, rebuild_machine = f"prop-{uuid.uuid4().hex}", f"sink-prop-{uuid.uuid4().hex}"
+    scan_times = [(c, base + timedelta(minutes=s), base + timedelta(minutes=s + d), status)
+                  for c, s, d, status in scans]
+    rebuilt = max(base + timedelta(minutes=s) for s, _, status in rebuilds if status == "ok")
+    try:
+        with connect(dsn) as conn:
+            for c, start, finish, status in scan_times:
+                conn.execute("INSERT INTO agents.collector_scan (machine, collector, started_at, "
+                             "finished_at, status, events, human) "
+                             "VALUES (%s, %s, %s, %s, %s, 0, 0)",
+                             (machine, c, start, finish, status))
+            for s, d, status in rebuilds:
+                conn.execute("INSERT INTO agents.collector_scan (machine, collector, started_at, "
+                             "finished_at, status, events, human) "
+                             "VALUES (%s, 'episode_link', %s, %s, %s, 0, 0)",
+                             (rebuild_machine, base + timedelta(minutes=s),
+                              base + timedelta(minutes=s + d), status))
+            for i, agent in enumerate(sessions):
+                conn.execute("INSERT INTO agents.event_session (event_id, machine, agent, "
+                             "session_id, run_origin) VALUES (%s, %s, %s, 's', 'interactive')",
+                             (f"{machine}-s{i}", machine, agent))
+            conn.commit()
+        cfg = Config(machine=machine, agents=(), webhook_url=None, webhook_secret=None,
+                     pg_dsn=dsn, home=Path("."))
+        assert Source(cfg).episodes_ready() == _watermark(
+            scan_times, sessions, rebuilt, {"claude_code"})
+        assert Source(cfg, local_context=True).episodes_ready() == _watermark(
+            scan_times, sessions, rebuilt, CONTEXT_AGENTS)
+    finally:
+        with connect(dsn) as conn:
+            conn.execute("DELETE FROM agents.collector_scan WHERE machine = %s OR machine = %s",
+                         (machine, rebuild_machine))
+            conn.execute("DELETE FROM agents.event_session WHERE machine = %s", (machine,))
+            conn.commit()

@@ -92,10 +92,12 @@ def _read(
     columns = []
     for column in description:
         name = '"' + column[0].replace('"', '""') + '"'
+        # substr of an empty text or blob is NULL, so an empty cell would come back as None
         columns.extend(
             [
                 f"CASE WHEN typeof({name}) IN ('text','blob') "
-                f"THEN substr(CAST({name} AS BLOB),1,{_MAX_RECORD_BYTES + 1}) ELSE {name} END",
+                f"THEN coalesce(substr(CAST({name} AS BLOB),1,{_MAX_RECORD_BYTES + 1}), X'') "
+                f"ELSE {name} END",
                 f"typeof({name})",
             ]
         )
