@@ -278,6 +278,10 @@ Rules worth knowing:
   enqueued earlier in the file by a `queue-operation` or a `queued_command` attachment.
   Pending hashes survive scan boundaries and are consumed when their prompt arrives.
   Slash, bash and skill prefixes win over the prompt source.
+- Not every human turn is a steer. Bash-mode input (`!`, `<bash-input>`) and control slash commands
+  (`/clear`, `/model`, `/usage`, `/login`, and the other names in `CONTROL_COMMANDS`) keep their
+  `kind='human'` row but get no `steer` row. A bare `/compact` is the same; `/compact` with
+  arguments is a prompt. Other slash commands, such as `/review` or a skill, send a prompt and count.
 - `after_interrupt`: the previous non-meta user record in the file was an interrupt.
 - Hook denials (`PreToolUse:... hook error`) are not rejections; they count in the turn's
   `hook_blocks` (and in `tool_errors`, which counts every errored tool_result).
@@ -641,11 +645,14 @@ and activity rows, including intervals that cannot be reconstructed later.
 
 ## Steer estimates: activity_event kind `steer_estimate` (`aut history-steers`)
 
-Session logs are gone for Claude Code from 2 March to 19 April 2026 and for most Codex days from
-11 February to 2 October 2026. One row per local day and agent holds an estimate from
+Session logs are gone for Claude Code from 2 March to 19 April 2026. Codex rollouts from February
+to October 2026 are read from the live and `archived_sessions` folders, both plain `.jsonl` and
+compressed `.jsonl.zst`; the Codex collector and `aut backfill --activity-only --agents codex` put
+those steers in the logs. One row per ledger day (`ledger_timezone`) and agent holds an estimate from
 `~/.claude/history.jsonl` or `~/.codex/history.jsonl`: `attrs` `count`, `source` (`history`), no
-text, no session. A day with counted steers from that agent gets no estimate. Slash and shell
-commands are left out, so this is not the steer rule. No view counts it as a steer. To remove it,
+text, no session. A day with counted steers from that agent gets no estimate. The estimate uses the
+same steer rule as the logs (`counts_as_steer`, plus injected text and scheduled automations), so
+control slash commands and `!` shell input are left out. No view counts it as a steer. To remove it,
 delete the rows of this kind.
 
 ## Commits per day: agents.git_commit_day (`aut git-days`)

@@ -18,6 +18,7 @@ from datetime import date, datetime, tzinfo
 from pathlib import Path
 
 from .collectors.claude_code import _is_injected
+from .collectors.claude_code_activity import counts_as_steer
 from .collectors.codex import is_scheduled_automation
 from .config import AutError, Config, ledger_zone
 from .event import ActivityEvent, make_event_id
@@ -32,10 +33,11 @@ SOURCES = {"claude_code": (".claude/history.jsonl", "display", "timestamp", 1000
 
 
 def is_steer(text: object) -> bool:
+    """The same rule as the logs (claude_code_activity.counts_as_steer): shell commands and control
+    slash commands are not steers, a slash command that hands the agent text is."""
     if not isinstance(text, str) or not text.strip():
         return False
-    return text.lstrip()[0] not in "/!" and not _is_injected(text) \
-        and not is_scheduled_automation(text)
+    return counts_as_steer(text) and not _is_injected(text) and not is_scheduled_automation(text)
 
 
 def daily_counts(path: Path, text_key: str, time_key: str, per_second: int, first: date,

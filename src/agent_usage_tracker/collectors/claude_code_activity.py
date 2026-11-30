@@ -11,6 +11,7 @@ github.com/kenn-io/agentsview, MIT licence, (c) its authors).
 
 from __future__ import annotations
 
+import re
 from collections import Counter
 from typing import Any, TypedDict
 from urllib.parse import urlparse
@@ -24,6 +25,45 @@ from .commits import commit_call, commit_dir, commit_shas
 from ._util import MS_PER_S, dict_or_empty, str_or_none
 
 _INTERRUPT = "[Request interrupted"
+# A steer is a prompt the agent works from. These slash commands only manage the session or its
+# tooling, so typing one is not a steer (a skill with text, /loop, /review or /bro is).
+CONTROL_COMMANDS = frozenset({
+    "/advisor", "/clear", "/codex:setup", "/codex:status", "/context", "/copy", "/doctor",
+    "/effort", "/exit", "/export", "/login", "/logout", "/low-priority", "/mcp", "/model",
+    "/pause", "/plugin", "/reload-plugins", "/usage", "/usage-credits",
+})
+_COMMAND_NAME = re.compile(r"<command-name>([^<]*)</command-name>")
+_COMMAND_ARGS = re.compile(r"<command-args>(.*?)</command-args>", re.S)
+
+
+def _command(text: str) -> tuple[str, str] | None:
+    """(name, args) of a slash command, from Claude's stored form (`<command-name>` tags) or the
+    typed form (`/name args`); None when the text is not a slash command."""
+    if text.startswith(("<command-name>", "<command-message>")):
+        name = _COMMAND_NAME.search(text)
+        args = _COMMAND_ARGS.search(text)
+        return (name.group(1).strip() if name else "", args.group(1) if args else "")
+    if text.startswith("/"):
+        head, _, args = text.partition(" ")
+        return head.strip(), args
+    return None
+
+
+def counts_as_steer(text: str) -> bool:
+    """Whether a human prompt is a steer. A shell command (`!`, `<bash-input>`) runs on this
+    machine: the agent sees only its output, so it is not a steer. A control slash command is
+    not one either, except `/compact` with a focus (its text is an instruction to the agent).
+    Every other prompt, slash commands with text included, is a steer."""
+    s = text.lstrip()
+    if s.startswith(("!", "<bash-input>")):
+        return False
+    command = _command(s)
+    if command is None:
+        return True
+    name, args = command
+    if name == "/compact":
+        return bool(args.strip())
+    return name not in CONTROL_COMMANDS
 _REJECTED = "The user doesn't want to proceed"
 
 
@@ -212,16 +252,19 @@ class Activity:
                        {"during_tool": "for tool use" in text_of(content)})
 
     def steer(self, o: dict[str, Any], uid: str, text: str, sess: EventSession) -> ActivityEvent | None:
-        """The steer row for a prompt the collector counted as human (None if it raised). Call after
-        record(o)."""
+        """The steer row for a prompt the collector counted as human (None if it raised, or the
+        prompt is not a steer: see counts_as_steer). Call after record(o)."""
         return best_effort(self.errors, self._steer, o, uid, text, sess)
 
-    def _steer(self, o: dict[str, Any], uid: str, text: str, sess: EventSession) -> ActivityEvent:
+    def _steer(self, o: dict[str, Any], uid: str, text: str,
+               sess: EventSession) -> ActivityEvent | None:
         s, ps = text.lstrip(), o.get("promptSource")
         prompt_hash = text_sha256(text)
         queued = ps == "queued" or (ps is None and prompt_hash in self.queued)
         if queued:
             self.queued.discard(prompt_hash)
+        if not counts_as_steer(text):
+            return None         # the human row still counts; only the steer is not a prompt
         if s.startswith("<bash-input>"):
             via = "bash_input"
         elif s.startswith("<skill>"):
