@@ -63,6 +63,42 @@ def test_snapshot_coverage_gates_updates(old_sources, new_sources, old_calls, ne
         assert json.loads(cur.updates[0][1][0]) == row.attrs
 
 
+GROWN = {"tool_calls": 4, "tool_errors": 1, "by_tool": {"bash": 3, "read": 1},
+         "max_identical_run": 3, "retry_flag": True, "runaway_flag": False,
+         "message_count": 9, "hook_blocks": 2, "revision_sources": ["a", "b"]}
+
+
+@pytest.mark.parametrize("change,allowed", [
+    ({}, True),                                                    # identical: nothing to refuse
+    ({"tool_calls": 5, "by_tool": {"bash": 4, "read": 1}}, True),  # a later, larger snapshot
+    ({"message_count": 3}, False),                                 # fewer messages
+    ({"hook_blocks": 0}, False),
+    ({"max_identical_run": 1, "retry_flag": False}, False),        # a shorter longest run
+    ({"retry_flag": False}, False),                                # a flag only turns on
+    ({"by_tool": {"bash": 3, "read": 0}}, False),                  # a tool count that shrank
+    ({"by_tool": {"bash": 3}}, False),                             # a tool that vanished
+    ({"by_tool": {"bash": 3, "read": 1, "edit": 1}}, True),        # a new tool
+    ({"message_count": "9"}, False),                               # wrong type fails closed
+    ({"by_tool": ["bash"]}, False),
+    ({"by_tool": {"bash": 3, "read": -1}}, False),
+])
+def test_snapshot_coverage_requires_every_aggregate_to_hold(change, allowed):
+    assert push._snapshot_covers(GROWN, {**GROWN, **change}) is allowed
+
+
+def test_a_snapshot_that_adds_an_aggregate_the_old_one_lacked_is_covering():
+    old = {"tool_calls": 2, "tool_errors": 0, "revision_sources": ["a"]}
+    assert push._snapshot_covers(old, {**old, "message_count": 3, "by_tool": {"bash": 2}})
+
+
+def test_same_sources_but_a_smaller_aggregate_never_replaces_the_stored_snapshot():
+    cur = Cursor([("ts", "fake", "turn", "test", GROWN)])
+    shorter = {**GROWN, "message_count": 2, "by_tool": {"bash": 3, "read": 1}}
+    row = replace(_act(), kind="turn", attrs=shorter)
+    push._write_activities(cur, [asdict(row)])
+    assert not cur.updates and not cur.inserts
+
+
 def test_snapshot_identity_collision_fails_closed():
     cur = Cursor([("ts", "another-agent", "turn", "test", {})])
     row = replace(_act(), kind="turn", attrs={"revision_sources": ["a"]})

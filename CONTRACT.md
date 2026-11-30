@@ -599,7 +599,8 @@ Guards, all on the machine before anything is sent:
 - control characters (NUL included) are removed from the app and title;
 - redaction replaces with `[redacted]`: URL credentials (`user:pass@`), `password=` / `secret=` /
   `token=` / `api_key=` / `access_key=` values, also with a prefix (`PGPASSWORD=`, `DB_PASSWORD=`,
-  `GITHUB_TOKEN=`, `access_token=`), `Bearer` values, JWTs, `sk-` keys, `github_pat_` and `gh[pousr]_` tokens,
+  `GITHUB_TOKEN=`, `access_token=`; a quoted value is replaced whole, spaces included, while a bare
+  value ends at whitespace, so quote a value that has spaces), `Bearer` values, JWTs, `sk-` keys, `github_pat_` and `gh[pousr]_` tokens,
   `xox[abprs]-` tokens, AWS access key ids, email addresses, and any unbroken run of 32+ base64
   characters (long hex, base64, and also long slugs or paths). The rest of the title is kept;
 - the browser URL is matched against the work patterns locally and never sent.

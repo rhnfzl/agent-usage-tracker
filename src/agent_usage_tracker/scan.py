@@ -131,6 +131,10 @@ class _CollectorPass:
             if ts is None:
                 self.agg["skipped_no_ts"] += 1
                 continue
+            if isinstance(e, UsageEvent) and not e.counts_storable():
+                # Dropped like a malformed record: sent, it would fail its whole batch for good.
+                self.diagnostics.skipped["malformed_records"] += 1
+                continue
             ts = ts if ts.tzinfo else ts.replace(tzinfo=timezone.utc)
             self.newest_ts = ts if self.newest_ts is None or ts > self.newest_ts else self.newest_ts
             if e.event_id in self.seen:
@@ -326,8 +330,9 @@ def run_export(cfg: Config, agents: Sequence[str], out: TextIO) -> tuple[int, in
     """Write all normalized events (from scratch, ignoring the watermark) as CSV to `out`.
     Column order matches push.COLUMNS / the sink table, so it loads via COPY. Useful for
     an offline bulk backfill or a bridged load where the live transport is not wired yet.
-    Returns (written, skipped, failed): skipped counts records with a missing/invalid ts, failed
-    names the usage collectors with a source they could not read, so the CSV is partial."""
+    Returns (written, skipped, failed): skipped counts records with a missing/invalid ts or a count
+    the sink cannot store, failed names the usage collectors with a source they could not read, so
+    the CSV is partial."""
     cfg = replace(cfg, agents=tuple(dict.fromkeys((*cfg.agents, *agents))))
     writer = csv.writer(out)
     writer.writerow(COLUMNS)
@@ -343,7 +348,7 @@ def run_export(cfg: Config, agents: Sequence[str], out: TextIO) -> tuple[int, in
                 for e in events:
                     if not isinstance(e, UsageEvent):   # the CSV is agents.usage_event only
                         continue
-                    if not valid_ts(e.ts):
+                    if not valid_ts(e.ts) or not e.counts_storable():
                         skipped += 1
                         continue
                     if e.event_id in seen:
@@ -358,7 +363,7 @@ def run_export(cfg: Config, agents: Sequence[str], out: TextIO) -> tuple[int, in
 
 def print_export(written: int, skipped: int, out_path: str | None) -> None:
     dest = f" -> {out_path}" if out_path else ""
-    skip_note = f" ({skipped} skipped: missing/invalid ts)" if skipped else ""
+    skip_note = f" ({skipped} skipped: missing/invalid ts or count)" if skipped else ""
     print(f"exported {written} events{skip_note}{dest}", file=sys.stderr)
 
 

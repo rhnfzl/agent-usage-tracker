@@ -318,3 +318,87 @@ def test_delivery_failure_keeps_other_paths_at_their_acknowledged_offsets(tmp_pa
         run.drain_all(collect, config(tmp_path), wm, "test")
     assert str(changed) not in wm["files"]
     assert wm["files"][str(other)]["off"] == len(b"first\n")
+
+
+def _ids(events):
+    return [row["event_id"] for row in events]
+
+
+def test_in_place_rewrite_that_regrows_past_the_offset_is_read_from_the_start(tmp_path):
+    """Truncating and rewriting a tracked file between two scans must not skip the start of the
+    new content, even when it has already grown past the old offset (same inode, size >= offset)."""
+    path = tmp_path / "a.jsonl"
+    path.write_bytes(b"".join(f"old-{i}\n".encode() for i in range(5)))
+    base = source(lambda: [str(path)])
+    wm = {}
+    first, _ = consume(base, tmp_path, wm)
+    assert _ids(first) == [f"old-{i}" for i in range(5)]
+    inode = path.stat().st_ino
+
+    with path.open("wb") as stream:     # O_TRUNC keeps the inode
+        stream.write(b"".join(f"new-{i}\n".encode() for i in range(12)))
+    assert path.stat().st_ino == inode and path.stat().st_size > wm["files"][str(path)]["off"]
+
+    rest, _ = consume(base, tmp_path, wm)
+    assert _ids(rest) == [f"new-{i}" for i in range(12)]
+
+
+def test_in_place_rewrite_with_a_shared_prefix_is_still_detected(tmp_path):
+    """Only the bytes just before the offset identify the consumed content: a rewrite that keeps
+    the first lines (a session header) but changes what followed them is a replacement."""
+    path = tmp_path / "a.jsonl"
+    path.write_bytes(b"header\nold-1\nold-2\n")
+    base = source(lambda: [str(path)])
+    wm = {}
+    consume(base, tmp_path, wm)
+    path.write_bytes(b"header\nnew-1\nnew-2\nnew-3\nnew-4\n")
+    rest, _ = consume(base, tmp_path, wm)
+    assert _ids(rest) == ["header", "new-1", "new-2", "new-3", "new-4"]
+
+
+def test_appends_never_look_like_a_replacement(tmp_path):
+    path = tmp_path / "a.jsonl"
+    path.write_bytes(b"one\ntwo\n")
+    base = source(lambda: [str(path)])
+    wm = {}
+    consume(base, tmp_path, wm)
+    for line in (b"three\n", b"four\n"):
+        with path.open("ab") as stream:
+            stream.write(line)
+        rest, _ = consume(base, tmp_path, wm)
+        assert _ids(rest) == [line.decode().strip()]
+
+
+def test_a_very_long_last_line_is_fingerprinted_by_its_tail_only(tmp_path):
+    path = tmp_path / "a.jsonl"
+    path.write_bytes(b"x" * 100_000 + b"\n")
+    base = source(lambda: [str(path)])
+    wm = {}
+    consume(base, tmp_path, wm)
+    assert wm["files"][str(path)]["tail"][0] <= _util.TAIL_BYTES
+    with path.open("ab") as stream:
+        stream.write(b"after\n")
+    rest, _ = consume(base, tmp_path, wm)
+    assert _ids(rest) == ["after"]
+
+
+def test_an_entry_saved_before_fingerprints_existed_resumes_where_it_was(tmp_path):
+    path = tmp_path / "a.jsonl"
+    path.write_bytes(b"one\ntwo\n")
+    base = source(lambda: [str(path)])
+    wm = {"files": {str(path): {"off": len(b"one\n"), "ino": path.stat().st_ino}}}
+    rest, _ = consume(base, tmp_path, wm)
+    assert _ids(rest) == ["two"]
+
+
+def test_a_corrupt_fingerprint_rereads_the_file_instead_of_wedging(tmp_path):
+    path = tmp_path / "a.jsonl"
+    path.write_bytes(b"one\ntwo\n")
+    base = source(lambda: [str(path)])
+    wm = {}
+    consume(base, tmp_path, wm)
+    wm["files"][str(path)]["tail"] = "garbage"
+    with path.open("ab") as stream:
+        stream.write(b"three\n")
+    rest, _ = consume(base, tmp_path, wm)
+    assert _ids(rest) == ["one", "two", "three"]       # a re-read: the sink dedups the repeats
