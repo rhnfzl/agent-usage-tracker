@@ -14,13 +14,17 @@ persisted so resuming from a byte offset keeps the right attribution across scan
 
 from __future__ import annotations
 
+import copy
 import glob
 import json
 import os
+import shutil
+import subprocess
 from collections import Counter
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterator, NamedTuple, TypedDict
+from typing import Any, Callable, Generator, Iterator, NamedTuple, TypedDict
 
 from ..config import Config
 from ..diagnostics import observe_client
@@ -34,12 +38,17 @@ from .activity_common import (Link, TurnAgg, add_call, best_effort, blank_tool_t
                               result_status, turn_attrs)
 from .commits import commit_call, commit_dir, commit_shas
 from ._util import (MALFORMED_RECORD, count_field, dict_or_empty, file_batches, listed,
-                    project_name, safe_int, str_or_none)
+                    project_name, raise_if_unreadable, safe_int, str_or_none, warn_skipped)
 
 NAME = "codex"
 # The watermark's format. Older state is upgraded once by _upgrade_state; delete a step from there
 # once no machine can still hold state that old.
 _STATE_V = 2
+# Lines read per chunk of a compressed archive: the same cap as a plain file's (_util._MAX_LINES).
+ARCHIVE_MAX_LINES = 50000
+# One file's rows from its new lines: (path, its private watermark entry, offset read from,
+# the lines, the skipped counter).
+ChunkRows = Callable[[str, Any, int, list[bytes], Counter[str]], list[Row]]
 
 
 class FileState(TypedDict, total=False):
@@ -66,13 +75,23 @@ def sessions_dir(home: Path) -> Path:
 
 
 def session_files(home: Path) -> list[str]:
+    """Plain rollouts, live and archived. A compressed rollout is archive_files' business."""
     # Codex moves finished rollouts to archived_sessions; event ids are content-based, so a moved
     # file re-read under its new path re-emits the same ids and the sink dedups them.
-    # Plain .jsonl only: the .jsonl.zst archives are from older Codex builds (last seen 2026-04).
-    return [path for root in sessions_dirs(home)
-            for pattern in (root / "**" / "rollout-*.jsonl",
-                            root.parent / "archived_sessions" / "rollout-*.jsonl")
-            for path in glob.glob(str(pattern), recursive=True)]
+    return [path for root in _rollout_roots(home)
+            for path in glob.glob(str(root / "**" / "rollout-*.jsonl"), recursive=True)]
+
+
+def archive_files(home: Path) -> list[str]:
+    """Compressed rollouts (`rollout-*.jsonl.zst`), live and archived. Codex compresses older
+    rollouts in place, so most history before the compression is only in these."""
+    return [path for root in _rollout_roots(home)
+            for path in glob.glob(str(root / "**" / "rollout-*.jsonl.zst"), recursive=True)]
+
+
+def _rollout_roots(home: Path) -> list[Path]:
+    return [root for sessions in sessions_dirs(home)
+            for root in (sessions, sessions.parent / "archived_sessions")]
 
 
 def sessions_dirs(home: Path) -> list[Path]:
@@ -80,6 +99,93 @@ def sessions_dirs(home: Path) -> list[Path]:
         return [root / "sessions" for root in engine_homes(home, NAME)]
     except SourceError as exc:
         raise CollectorUnavailable(str(exc)) from exc
+
+
+def _zstd_command() -> list[str] | None:
+    """`zstd -dc`, the decompressor for the `.zst` archives, or None when this machine has none.
+    Not zstdcat: that is `zstd -dcf`, which passes input that is not zstd through unchanged, so a
+    damaged archive would be read as text instead of counted as unreadable."""
+    path = shutil.which("zstd")
+    return [path, "-dc"] if path else None
+
+
+def _decompressed(path: str) -> Generator[bytes, None, None]:
+    """The lines of a compressed rollout, decompressed as they are read. OSError when the tool is
+    missing or the archive cannot be decompressed, so the caller counts it unreadable."""
+    cmd = _zstd_command()
+    if cmd is None:
+        raise OSError("no zstd decompressor on this machine (install zstd)")
+    proc = subprocess.Popen([*cmd, path], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    assert proc.stdout is not None
+    try:
+        yield from proc.stdout
+    finally:
+        proc.stdout.close()
+        code = proc.wait()
+    # Reached only when the stream was read to its end: a reader that stopped early closes the
+    # generator, which skips this check.
+    if code:
+        raise OSError(f"zstd could not decompress {path} (exit {code})")
+
+
+def _stream_lines(path: str) -> Generator[bytes, None, None]:
+    """Lines of a rollout, plain or compressed."""
+    if path.endswith(".zst"):
+        yield from _decompressed(path)
+        return
+    with open(path, "rb") as fh:
+        yield from fh
+
+
+def _archive_lines(path: str, start: int, max_lines: int) -> tuple[list[bytes], int, bool]:
+    """Up to `max_lines` lines of a compressed rollout after decompressed byte `start` (a line
+    boundary). Returns (lines, new decompressed offset, whether the archive ended)."""
+    lines: list[bytes] = []
+    consumed = 0
+    with closing(_decompressed(path)) as stream:
+        for raw in stream:
+            consumed += len(raw)
+            if consumed <= start:
+                continue
+            lines.append(raw)
+            if len(lines) >= max_lines:
+                return lines, consumed, False
+    return lines, consumed, True
+
+
+def _archive_batches(paths: list[str], files: dict[str, Any], chunk_rows: ChunkRows,
+                     skipped: Counter[str], max_lines: int) -> Iterator[Batch]:
+    """Batches for compressed rollouts. An archive is immutable, so its entry is keyed by inode
+    and compressed size, its offset counts decompressed bytes, and it is 'complete' once read to
+    its end: a complete entry with the same identity is never decompressed again. These files do
+    not take part in the live-file snapshot (_util.file_snapshot): they cannot grow."""
+    for path in paths:
+        try:
+            st = os.stat(path)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            skipped["unreadable"] += 1
+            continue
+        entry = files.get(path) or {}
+        same = entry.get("ino") == st.st_ino and entry.get("csize") == st.st_size
+        if same and entry.get("complete"):
+            continue
+        cur: dict[str, Any] = copy.deepcopy(entry) if same else dict(_fresh_state(st))
+        cur["csize"], cur["complete"] = st.st_size, False
+        start = safe_int(cur.get("off"))
+        try:
+            lines, new_off, complete = _archive_lines(path, start, max_lines)
+        except OSError:
+            skipped["unreadable"] += 1
+            continue
+        cur["off"], cur["complete"] = new_off, complete
+        events = chunk_rows(path, cur, start, lines, skipped)
+
+        def advance_watermark(p: str = path, c: dict[str, Any] = cur) -> None:
+            files[p] = c
+
+        yield events, advance_watermark
 
 
 def imported_until(home: Path) -> dict[str, datetime]:
@@ -185,7 +291,11 @@ def _set_meta(cur: FileState, p: dict[str, Any], keys: RepoKeys) -> None:
     repo from the cwd, else the remote URL (hashed, never kept), and the branch, as keys."""
     observe_client(p.get("originator"))
     cur["meta"] = {"id": str_or_none(p.get("id")), "parent": str_or_none(p.get("parent_thread_id")),
-                   "origin": run_origin(p)}
+                   "origin": run_origin(p),
+                   # What T3's quarantine needs (t3.native_clients), saved so a scan need not
+                   # reopen the rollout to learn it.
+                   "originator": str_or_none(p.get("originator")),
+                   "client_sid": str_or_none(p.get("id") or p.get("session_id"))}
     cur["cwd"] = p.get("cwd") or cur.get("cwd")
     cur["meta"]["link"] = _meta_link(p, keys)
 
@@ -537,11 +647,22 @@ def _chunk_rows(path: str, recs: list[ParsedRecord], cur: FileState, keys: RepoK
     return events + act.events
 
 
+def rollout_head(path: str) -> dict[str, Any] | None:
+    """The first record of a rollout, plain or compressed; None when it has none."""
+    try:
+        with closing(_stream_lines(path)) as stream:
+            first = next(iter(stream), b"")
+        o = json.loads(first)
+    except (OSError, ValueError):
+        return None
+    return o if isinstance(o, dict) else None
+
+
 def _prepare_import(path: str, cur: FileState, off: int, keys: RepoKeys,
                     imports: dict[str, datetime]) -> None:
     sid = (cur.get("meta") or {}).get("id")
     if not isinstance(sid, str):
-        head = first_record(path)
+        head = rollout_head(path)
         payload = head.get("payload") if head else None
         sid = payload.get("id") or payload.get("session_id") if isinstance(payload, dict) else None
     if not isinstance(sid, str) or sid not in imports:
@@ -552,7 +673,7 @@ def _prepare_import(path: str, cur: FileState, off: int, keys: RepoKeys,
     # A later native format must not renumber the completed imported prefix.
     modern = False
     try:
-        with open(path, "rb") as stream:
+        with closing(_stream_lines(path)) as stream:
             for line in stream:
                 record = parse_record(line)
                 if record and imported_record(record, bound) and record.get("type") == "event_msg":
@@ -563,7 +684,7 @@ def _prepare_import(path: str, cur: FileState, off: int, keys: RepoKeys,
         if off:
             prior = _fresh_state(Path(path).stat())
             prior["import_has_um"] = modern
-            with open(path, "rb") as stream:
+            with closing(_stream_lines(path)) as stream:
                 consumed, chunk_start = 0, 0
                 lines: list[bytes] = []
                 for line in stream:
@@ -597,7 +718,8 @@ def _trim_state(cur: FileState) -> None:
 def collect(cfg: Config, wm: dict[str, Any]) -> Iterator[Batch]:
     # The discovered files decide: a home can hold archived_sessions with no sessions/ at all.
     paths = listed(str(cfg.home), lambda: session_files(cfg.home))
-    if not paths:
+    archives = listed(str(cfg.home) + "#zst", lambda: archive_files(cfg.home))
+    if not paths and not archives:
         return
     keys = RepoKeys(cfg.repo_key_salt)
     imports = imported_until(cfg.home)
@@ -614,3 +736,7 @@ def collect(cfg: Config, wm: dict[str, Any]) -> Iterator[Batch]:
 
     yield from file_batches(NAME, paths, wm["files"], _fresh_state, chunk_rows,
                             context=json.dumps(sorted((k, v.isoformat()) for k, v in imports.items())))
+    skipped: Counter[str] = Counter()
+    yield from _archive_batches(archives, wm["files"], chunk_rows, skipped, ARCHIVE_MAX_LINES)
+    warn_skipped(NAME, skipped)
+    raise_if_unreadable(NAME, skipped)

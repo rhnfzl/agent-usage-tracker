@@ -195,10 +195,12 @@ def test_steer_and_filters() -> None:
         assert {e.event_id for e in hum} == {make_event_id(NAME, "human", u) for u in human_uids}, \
             sorted(e.event_id for e in hum)
         steers = {e.event_id: e for e in _acts(evs, "steer")}
-        assert set(steers) == {make_event_id(NAME, "steer", u) for u in human_uids}   # 1:1
-        via = {u: steers[make_event_id(NAME, "steer", u)].attrs["via"] for u in human_uids}
+        # h5 is bash-mode input: a human row, but not a steer (see counts_as_steer)
+        steer_uids = human_uids - {"h5"}
+        assert set(steers) == {make_event_id(NAME, "steer", u) for u in steer_uids}
+        via = {u: steers[make_event_id(NAME, "steer", u)].attrs["via"] for u in steer_uids}
         assert via == {"h1": "typed", "h2": "typed", "h3": "suggestion_accepted",
-                       "h4": "slash_command", "h5": "bash_input", "h6": "skill",
+                       "h4": "slash_command", "h6": "skill",
                        "h7": "queued", "h8": "queued", "h9": "typed"}, via
         s1 = steers[make_event_id(NAME, "steer", "h1")]
         assert s1.attrs["words"] == 5 and s1.attrs["chars"] == len(TYPED), s1.attrs
@@ -466,7 +468,7 @@ def test_usage_filter_only_on_fresh_read() -> None:
                 fh.write(json.dumps(r) + "\n")
         live = _collect(home, wm)
         assert [e.event_id for e in _humans(live)] == [make_event_id(NAME, "human", "u1")], live
-        assert len(_acts(live, "steer")) == 1
+        assert _acts(live, "steer") == []   # /usage is a control command: human row only, no steer
         full = _collect(home)        # and so does a full re-read of the same file
         assert make_event_id(NAME, "human", "u1") in {e.event_id for e in _humans(full)}
         g = home / ".claude/projects/-p/S2.jsonl"
@@ -611,5 +613,5 @@ def test_activity_backfill_sends_no_usage(monkeypatch) -> None:
         assert inserts and all("agents.activity_event" in sql for sql, _ in inserts), log
         assert sum(len(r) for _, r in inserts) == n_acts
         assert counts == dry and dry["activity"] == n_acts and dry["rows"] == 0, dry
-        assert dry["by_kind"]["steer"] == 9 and dry["via"]["queued"] == 2, dry
+        assert dry["by_kind"]["steer"] == 8 and dry["via"]["queued"] == 2, dry   # 9 human, bash-input excluded
     _run(check)

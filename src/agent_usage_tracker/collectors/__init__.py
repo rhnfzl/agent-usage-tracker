@@ -60,7 +60,7 @@ def _stamped(collect: Collect, cfg: Config, wm: dict[str, Any],
     linked = collect is not t3.collect and "t3" in cfg.agents and bool(cfg.t3_activity_since)
     read_at = datetime.now(timezone.utc)
     bindings = t3.native_bindings(cfg) if linked else {}
-    clients = t3.native_clients(cfg) if linked and collect is codex.collect else set()
+    clients = t3.native_clients(cfg, wm) if linked and collect is codex.collect else set()
     with file_snapshot(snapshot):
         source = collect(cfg, wm)
     try:
@@ -76,7 +76,7 @@ def _stamped(collect: Collect, cfg: Config, wm: dict[str, Any],
                 read_at = datetime.now(timezone.utc)
                 bindings = t3.native_bindings(cfg)
                 if collect is codex.collect:
-                    clients = t3.native_clients(cfg)
+                    clients = t3.native_clients(cfg, wm)
             if bindings or clients:
                 events = t3.canonicalize(list(events), bindings, clients,
                                          parse_ts(cfg.t3_activity_since))
