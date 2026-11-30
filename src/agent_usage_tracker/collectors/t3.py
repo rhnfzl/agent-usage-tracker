@@ -9,7 +9,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Collection, Iterator
+from typing import Any, Collection, Iterator, Mapping
 
 from ..config import Config
 from ..event import (
@@ -25,7 +25,7 @@ from ..event import (
 )
 from . import codex
 from ._util import project_name
-from .activity_common import first_record, human_event, ms_between
+from .activity_common import human_event, ms_between
 
 NAME = "t3"
 _PREFIX = "orchestration_v2_projection_"
@@ -300,19 +300,28 @@ def native_bindings(cfg: Config) -> dict[tuple[str, str], list[Binding]]:
         return {}
 
 
-def native_clients(cfg: Config) -> set[tuple[str, str]]:
-    """Client provenance can quarantine T3 Codex mirrors before a strong app binding exists."""
+def native_clients(cfg: Config, wm: Mapping[str, Any] | None = None) -> set[tuple[str, str]]:
+    """Client provenance can quarantine T3 Codex mirrors before a strong app binding exists. Every
+    Codex rollout is checked, compressed archives included. A rollout the Codex watermark already
+    holds answers from its saved identity, so a scan does not reopen each archive."""
     if "t3" not in cfg.agents or not cfg.t3_activity_since:
         return set()
     clients = set()
+    files = (wm or {}).get("files") or {}
     # shortcut: the native thread stays T3-owned after cutover; direct CLI resumes need per-launch provenance.
-    for path in codex.session_files(cfg.home):
-        head = first_record(path)
-        payload = head.get("payload") if head and head.get("type") == "session_meta" else None
-        if isinstance(payload, dict) and payload.get("originator") == "T3 Code":
+    for path in [*codex.session_files(cfg.home), *codex.archive_files(cfg.home)]:
+        meta = (files.get(path) or {}).get("meta") or {}
+        if "originator" in meta:
+            originator, sid = meta["originator"], meta.get("client_sid")
+        else:
+            head = codex.rollout_head(path)
+            payload = head.get("payload") if head and head.get("type") == "session_meta" else None
+            if not isinstance(payload, dict):
+                continue
+            originator = payload.get("originator")
             sid = payload.get("id") or payload.get("session_id")
-            if isinstance(sid, str):
-                clients.add(("codex", sid))
+        if originator == "T3 Code" and isinstance(sid, str):
+            clients.add(("codex", sid))
     return clients
 
 
