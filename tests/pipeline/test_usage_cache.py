@@ -60,7 +60,9 @@ def test_settled_logs_are_answered_from_the_cache(tmp_path, monkeypatch, max_lin
     expected = uncached(cfg, monkeypatch)
     assert not cache_path().exists()
     assert report_and_export(cfg) == expected
-    assert cache_path().exists() and cache_path().stat().st_mode & 0o777 == 0o600
+    assert cache_path().exists()
+    if os.name != "nt":  # Windows has no POSIX modes
+        assert cache_path().stat().st_mode & 0o777 == 0o600
     no_log_reads(monkeypatch)
     assert report_and_export(cfg) == expected
 
