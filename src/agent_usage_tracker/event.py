@@ -14,7 +14,7 @@ cached, so its collector subtracts cached to keep the same meaning everywhere.
 from __future__ import annotations
 
 import hashlib
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 from datetime import datetime
 from typing import Any, Callable, Literal, Sequence
 
@@ -81,15 +81,26 @@ class UsageEvent:
         return getattr(self, name)
 
     def to_dict(self) -> dict[str, Any]:
-        d = asdict(self)
-        del d["session"]                # session rows go out separately, never in the usage payload
-        return d
+        # Session rows go out separately, never in the usage payload. Every other field holds an
+        # immutable plain value, so a shallow read equals asdict() at a fraction of its cost.
+        return {name: getattr(self, name) for name in _payload_fields(type(self))}
 
     def session_row(self) -> dict[str, Any] | None:
         if self.session is None:
             return None
         return {"event_id": self.event_id, "machine": self.machine, "agent": self.agent,
                 **asdict(self.session)}
+
+
+_PAYLOAD_FIELDS: dict[type, tuple[str, ...]] = {}
+
+
+def _payload_fields(cls: type[UsageEvent]) -> tuple[str, ...]:
+    """A usage class's fields but its session, a subclass's own included."""
+    found = _PAYLOAD_FIELDS.get(cls)
+    if found is None:
+        found = _PAYLOAD_FIELDS[cls] = tuple(f.name for f in fields(cls) if f.name != "session")
+    return found
 
 
 @dataclass(slots=True)

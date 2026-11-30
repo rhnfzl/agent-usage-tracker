@@ -14,6 +14,7 @@ from typing import Any, Callable, Iterable, Iterator, Sequence
 
 from ..event import Batch, CollectorUnavailable, Row
 from ..diagnostics import note_skips
+from .usage_cache import CachedChunk, current_cache, settled, usage_rows
 
 # Cap lines read per file per scan so a huge first-scan/backfill file can't spike memory.
 # The offset is committed at the cap, so the next scan simply continues from there.
@@ -29,6 +30,7 @@ class FileSnapshot:
     bounds: dict[str, tuple[int, int]] = field(default_factory=dict)
     frozen: bool = False
     deferred: dict[str, dict[str, Any]] = field(default_factory=dict)
+    listings: dict[str, list[str]] = field(default_factory=dict)
 
     def restart_deferred(self) -> None:
         # A truncated file can remain as long as its old offset; force a fresh read next run.
@@ -46,6 +48,17 @@ def file_snapshot(snapshot: FileSnapshot) -> Iterator[None]:
         yield
     finally:
         _SNAPSHOT.reset(token)
+
+
+def listed(key: str, list_paths: Callable[[], list[str]]) -> list[str]:
+    """One directory listing per drain. A later pass reads only files the first admitted, so
+    listing a large log tree again on every pass finds nothing it may read."""
+    snapshot = _SNAPSHOT.get()
+    if snapshot is None:
+        return list_paths()
+    if key not in snapshot.listings:
+        snapshot.listings[key] = list_paths()
+    return snapshot.listings[key]
 
 
 class _SnapshotChanged(Exception):
@@ -186,16 +199,21 @@ def same_file(fstate: dict[str, Any], st: os.stat_result) -> bool:
     return fstate.get("ino") == st.st_ino and st.st_size >= safe_int(fstate.get("off"))
 
 
+CachedLookup = Callable[[str, os.stat_result, int, int | None, Any], CachedChunk | None]
+
+
 def changed_files(paths: Iterable[str], files: dict[str, Any], fresh: Callable[[os.stat_result], Any],
                   skipped: Counter[str], revisit: Callable[[Any], bool] | None = None,
-                  ) -> Iterator[tuple[str, Any, int, list[bytes], int]]:
+                  cached: CachedLookup | None = None,
+                  ) -> Iterator[tuple[str, Any, int, list[bytes] | CachedChunk, int]]:
     """Each file of `paths` with something to do: (path, private copy of its entry in `files`,
     offset read from, complete new lines, new offset). That is a file with bytes past its entry,
     one whose entry must restart (replaced or truncated: an offset left standing would skip bytes
     if it regrew past it), and one whose entry `revisit` wants looked at with no new bytes.
     `fresh(st)` is the entry of a file seen for the first time or replaced. The copy is deep so
     that only the caller's watermark callback can publish a chunk's state. A file that cannot be
-    read is counted in skipped["unreadable"]."""
+    read is counted in skipped["unreadable"]. When `cached(path, st, off, end_offset, entry)`
+    returns a chunk, it stands in for the new lines and the file is not read."""
     snapshot = _SNAPSHOT.get()
     for path in paths:
         end_offset = None
@@ -222,8 +240,13 @@ def changed_files(paths: Iterable[str], files: dict[str, Any], fresh: Callable[[
             size = st.st_size if end_offset is None else end_offset
             if size <= off and not restart and not (revisit and revisit(prev)):
                 continue
-            lines, new_off = (read_new_lines(path, off) if end_offset is None else
-                              read_new_lines(path, off, end_offset=end_offset))
+            hit = cached(path, st, off, end_offset, prev) if cached and off < size else None
+            lines: list[bytes] | CachedChunk
+            if hit is not None:
+                lines, new_off = hit, hit.new_off
+            else:
+                lines, new_off = (read_new_lines(path, off) if end_offset is None else
+                                  read_new_lines(path, off, end_offset=end_offset))
         except _SnapshotChanged:
             assert snapshot is not None
             snapshot.deferred[path] = files
@@ -239,14 +262,41 @@ def changed_files(paths: Iterable[str], files: dict[str, Any], fresh: Callable[[
 def file_batches(name: str, paths: Iterable[str], files: dict[str, Any],
                  fresh: Callable[[os.stat_result], Any],
                  chunk_rows: Callable[[str, Any, int, list[bytes], Counter[str]], Sequence[Row]],
-                 revisit: Callable[[Any], bool] | None = None) -> Iterator[Batch]:
+                 revisit: Callable[[Any], bool] | None = None, *, context: str = "",
+                 ) -> Iterator[Batch]:
     """A tailing collector's batches over changed_files. `chunk_rows(path, cur, off, lines, skipped)`
     makes one file's rows and updates `cur`, the private copy of its entry, whose "off" already
-    holds the new offset; the entry is published only when the batch's callback runs."""
+    holds the new offset; the entry is published only when the batch's callback runs.
+
+    Inside usage_reads(), a chunk's usage rows come from the cache when its file is unchanged.
+    `context` names whatever else the rows depend on beyond the file and its entry."""
     skipped: Counter[str] = Counter()
-    for path, cur, off, lines, new_off in changed_files(paths, files, fresh, skipped, revisit):
-        cur["off"] = new_off
-        events = chunk_rows(path, cur, off, lines, skipped)
+    cache = current_cache()
+    pending: dict[tuple[str, int], tuple[str, bool]] = {}
+
+    def cached(path: str, st: os.stat_result, off: int, end_offset: int | None,
+               entry: Any) -> CachedChunk | None:
+        assert cache is not None
+        fingerprint = cache.fingerprint(name, context, path, st, off, end_offset, entry)
+        pending[(path, off)] = (fingerprint, settled(st))
+        return cache.get(name, path, off, fingerprint)
+
+    for path, cur, off, lines, new_off in changed_files(paths, files, fresh, skipped, revisit,
+                                                        cached if cache else None):
+        if isinstance(lines, CachedChunk):
+            pending.pop((path, off), None)
+            cur = lines.entry
+            skipped.update(lines.skipped)
+            events: Sequence[Row] = lines.rows
+        else:
+            cur["off"] = new_off
+            before = skipped.copy()
+            events = chunk_rows(path, cur, off, lines, skipped)
+            fingerprint, keep = pending.pop((path, off), ("", False))
+            rows = usage_rows(events) if cache is not None and keep else None
+            if cache is not None and rows is not None:
+                cache.put(name, path, off, fingerprint,
+                          CachedChunk(new_off, cur, skipped - before, rows))
 
         def advance_watermark(p: str = path, c: dict[str, Any] = cur) -> None:
             files[p] = c

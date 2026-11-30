@@ -46,6 +46,9 @@ aut setup
 aut summary --period week --group-by agent
 ```
 
+The first report parses every saved log, which takes minutes for a large history. Later reports
+reuse the parsed rows of unchanged logs and parse only what changed.
+
 `aut setup` previews the config path and shows which log sources it can find. A source marked
 `available` means AUT found the log location. Use the summary to check whether it contains usage.
 Use `aut setup --json` to see settings, local scan evidence, and delivery status as separate fields.

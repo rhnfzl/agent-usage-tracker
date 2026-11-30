@@ -30,8 +30,9 @@ from ..repo_keys import RepoKeys
 from ..state import parse_record
 from ..sources import SourceError, engine_homes
 from .activity_common import IDLE_S, best_effort, drop_raw_shas, human_event, pad_pending, text_of
-from ._util import MALFORMED_RECORD, count_field, file_batches, project_name, str_or_none
+from ._util import MALFORMED_RECORD, count_field, file_batches, listed, project_name, str_or_none
 from .claude_code_activity import Activity, ActivityState
+from .usage_cache import usage_only
 
 NAME = "claude_code"
 # The watermark's format. Older state is upgraded once by _upgrade_state; delete a step from there
@@ -414,6 +415,7 @@ def _chunk_rows(path: str, base: Path, lines: list[bytes], from_start: bool, cur
     turn = str_or_none(cur.get("turn"))
     act = Activity(NAME, path, ident.subagent, cur.get("act"), keys)
     steers: list[tuple[ActivityEvent | None, bool]] = []
+    record_activity = not usage_only()
     for raw in lines:
         o = parse_record(raw)
         if o is None:
@@ -424,7 +426,8 @@ def _chunk_rows(path: str, base: Path, lines: list[bytes], from_start: bool, cur
             if typ == "user":
                 turn = _next_turn(o, ident.subagent, turn)
             sess = _session_of(o, ident, turn)
-            best_effort(act.errors, act.record, o, sess)
+            if record_activity:
+                best_effort(act.errors, act.record, o, sess)
             if typ == "user":
                 text = human_text(o)
                 if text is None:
@@ -480,5 +483,6 @@ def collect(cfg: Config, wm: dict[str, Any]) -> Iterator[Batch]:
         return _chunk_rows(path, base, lines, not off, cur, keys, skipped)
 
     for base in roots:
-        yield from file_batches(NAME, glob.glob(str(base / "**" / "*.jsonl"), recursive=True),
+        pattern = str(base / "**" / "*.jsonl")
+        yield from file_batches(NAME, listed(pattern, lambda: glob.glob(pattern, recursive=True)),
                                 wm["files"], _fresh_state, chunk_rows, _has_open_link_turn)

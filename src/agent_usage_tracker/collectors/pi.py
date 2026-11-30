@@ -33,8 +33,8 @@ from .activity_common import (IDLE_S, Link, TurnAgg, add_call, best_effort, blan
                               first_record, human_event, ms_between, pad_pending, pop_pending,
                               record_commits, text_of, tool_key, turn_attrs)
 from .commits import commit_call, commit_dir, commit_shas
-from ._util import (MALFORMED_RECORD, count_field, dict_or_empty, file_batches, project_name,
-                    safe_int, str_or_none)
+from ._util import (MALFORMED_RECORD, count_field, dict_or_empty, file_batches, listed,
+                    project_name, safe_int, str_or_none)
 
 NAME = "pi"
 _UUID = re.compile(r"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$")
@@ -393,5 +393,6 @@ def collect(cfg: Config, wm: dict[str, Any]) -> Iterator[Batch]:
         _trim_state(cur)
         return events
 
-    yield from file_batches(NAME, session_files(cfg.home), wm["files"], _fresh_state, chunk_rows,
+    yield from file_batches(NAME, listed(str(cfg.home), lambda: session_files(cfg.home)),
+                            wm["files"], _fresh_state, chunk_rows,
                             revisit=lambda cur: bool((cur.get("act") or {}).get("open")))
