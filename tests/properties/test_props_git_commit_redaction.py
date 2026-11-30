@@ -823,7 +823,9 @@ class _TrapWorld:
                 _set(git_dir, 'protocol "git"', "allow", git_allow)
         if "alternates" in armed:
             (git_dir / "objects" / "info").mkdir(exist_ok=True)
-            (git_dir / "objects" / "info" / "alternates").write_text(f"{self.alt}/objects\n")
+            (git_dir / "objects" / "info" / "alternates").write_text(
+                f"{self.alt}/objects\n", newline="\n"
+            )
             _set(git_dir, "core", "alternateRefsCommand", self._script("alternates"))
 
     def _script(self, name: str) -> str:
@@ -834,7 +836,7 @@ class _TrapWorld:
 
     def new_ref(self, name: str) -> None:
         """A ref on origin this clone lacks, so a fetch has something to negotiate and update."""
-        (self.origin / "refs" / "heads" / name).write_text(self.tip + "\n")
+        (self.origin / "refs" / "heads" / name).write_text(self.tip + "\n", newline="\n")
 
     def fired(self) -> set[str]:
         names = {p.name for p in self.marks.iterdir()}
@@ -969,7 +971,7 @@ def _origin_head_world(root: Path, template: Path, with_main: bool) -> tuple[Pat
     if with_main:
         origin_main = repo / ".git" / "refs" / "remotes" / "origin" / "main"
         origin_main.parent.mkdir(parents=True)
-        origin_main.write_text(tip + "\n")
+        origin_main.write_text(tip + "\n", newline="\n")
     return repo, tip
 
 
@@ -989,10 +991,10 @@ def test_default_ref_never_takes_a_target_outside_origin(
     fallback to origin's main ref still works."""
     with tempfile.TemporaryDirectory() as d:
         repo, tip = _origin_head_world(Path(d), default_ref_template, with_main)
-        (repo / ".git" / target).write_text(tip + "\n")  # makes the odd symref resolve
+        (repo / ".git" / target).write_text(tip + "\n", newline="\n")  # makes the odd symref resolve
         head = repo / ".git" / "refs" / "remotes" / "origin" / "HEAD"
         head.parent.mkdir(parents=True, exist_ok=True)
-        head.write_text(f"ref: {target}\n")
+        head.write_text(f"ref: {target}\n", newline="\n")
         default, answered = og._default_ref(str(repo))
         assert answered
         assert default == ("refs/remotes/origin/main" if with_main else None)
@@ -1247,7 +1249,7 @@ def test_the_freshest_clone_decides_whatever_the_clone_order(
         # writes, which cost fewer git launches than add, commit, revert and update-ref.
         (fresh / ".git" / "objects" / "info").mkdir(parents=True, exist_ok=True)
         (fresh / ".git" / "objects" / "info" / "alternates").write_text(
-            f"{stale / '.git' / 'objects'}\n"
+            f"{(stale / '.git' / 'objects').as_posix()}\n", newline="\n"
         )
         landed = _fast_import(
             stale,
