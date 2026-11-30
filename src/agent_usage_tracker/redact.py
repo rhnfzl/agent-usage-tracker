@@ -17,8 +17,13 @@ PATTERNS = (
     ("url_credentials", re.compile(r"://[^\s/@:]+:[^\s/@]+@"), "://" + _REDACTED + "@"),
     # no leading \b: env names (PGPASSWORD=, DB_PASSWORD=, GITHUB_TOKEN=) carry a prefix, and it
     # stays in the text untouched, so matching it too (cubic on a word run) would add nothing
+    # A quoted value is taken whole, spaces included (an unterminated one runs to the end of the
+    # line); a bare value ends at whitespace. Each alternative starts on its own character, so a
+    # run of quotes or backslashes is never rescanned.
     ("assignment", re.compile(r"(password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key)"
-                              r"(\s*[=:]\s*)\S+", re.I), r"\1\2" + _REDACTED),
+                              r"""(\s*[=:]\s*)(?:"(?:[^"\\\n]|\\.)*"?"""
+                              r"""|'(?:[^'\\\n]|\\.|'')*'?|\S+)""", re.I),
+     r"\1\2" + _REDACTED),
     ("json_credential", re.compile(
         r'((?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|authorization|cookie)'
         r'"\s*:\s*)"(?:[^"\\]|\\.)*"', re.I), r'\1"' + _REDACTED + '"'),

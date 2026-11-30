@@ -18,6 +18,8 @@ from dataclasses import asdict, dataclass, field, fields
 from datetime import datetime
 from typing import Any, Callable, Literal, Sequence
 
+INT64_MAX = 2**63 - 1       # the largest count the sink's bigint columns hold
+
 RunOrigin = Literal["interactive", "automated", "subagent", "unknown"]
 UsageKind = Literal["agent", "human"]    # agent: an assistant turn with tokens; human: a user prompt
 TimeSource = Literal["aw", "manual"]
@@ -75,6 +77,14 @@ class UsageEvent:
     project: str | None = None               # working-dir basename, never a full path
     machine: str | None = field(default=None)  # stamped by the runner, not the collector
     session: EventSession | None = None        # claude_code, codex, pi, cursor_cli; never in to_dict()
+
+    def counts_storable(self) -> bool:
+        """Are all token counts whole numbers the sink's bigint columns can hold? One row that
+        is not makes every INSERT of its batch fail, so the watermark could never pass it."""
+        counts = (self.input_tokens, self.output_tokens, self.cache_read_tokens,
+                  self.cache_write_tokens, self.total_tokens)
+        return all(type(n) is int and 0 <= n <= INT64_MAX for n in (
+            *counts, *(() if self.reasoning_tokens is None else (self.reasoning_tokens,))))
 
     def observed_token_count(self, name: str) -> int | None:
         """The token count used by local reports."""

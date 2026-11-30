@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import os
 import sys
 from collections import Counter
@@ -12,13 +13,15 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Callable, Iterable, Iterator, Sequence
 
-from ..event import Batch, CollectorUnavailable, Row
+from ..event import INT64_MAX, Batch, CollectorUnavailable, Row
 from ..diagnostics import note_skips
 from .usage_cache import CachedChunk, current_cache, settled, usage_rows
 
 # Cap lines read per file per scan so a huge first-scan/backfill file can't spike memory.
 # The offset is committed at the cap, so the next scan simply continues from there.
 _MAX_LINES = 50000
+# How much of the last consumed line identifies the content before a watermark's offset.
+TAIL_BYTES = 4096
 MS_PER_S = 1000
 # What a malformed log record can raise while it is read. OverflowError: int(inf) from a 1e400.
 MALFORMED_RECORD = (KeyError, TypeError, ValueError, AttributeError, OverflowError)
@@ -100,12 +103,14 @@ def safe_int(value: object, default: int = 0) -> int:
 
 
 def count_field(record: dict[str, Any], key: str) -> int:
-    """A token count from a log record; absent or null is 0. Raises on a malformed one, which the
-    caller counts as a malformed record."""
+    """A token count from a log record; absent or null is 0. Raises on a malformed or out-of-range
+    one, which the caller counts as a malformed record."""
     raw = record.get(key) or 0
     count = int(raw)
     if count < 0 or (isinstance(raw, float) and raw < 0):
         raise ValueError("negative token count")
+    if count > INT64_MAX:       # the sink stores bigint; a larger one would wedge its batch
+        raise ValueError("token count out of range")
     return count
 
 
@@ -182,8 +187,9 @@ def read_new_lines(path: str, offset: int, *, end_offset: int | None = None,
 
 def same_file(fstate: dict[str, Any], st: os.stat_result) -> bool:
     """May a tail resume from this watermark entry? False on first sight (empty entry), when the
-    file behind the path changed (rotated/replaced), and when it was truncated in place, so the
-    beginning of a replacement is never skipped.
+    file behind the path changed (rotated/replaced), and when it was seen shorter than the offset.
+    A file rewritten in place that has regrown past the offset looks the same here; changed_files
+    catches it by comparing the bytes before the offset (tail_matches).
 
     Identity is st_ino ALONE, deliberately not (st_dev, st_ino). st_dev is assigned at mount,
     not intrinsic to the volume: macOS/APFS hands out a different number after every reboot. Any
@@ -200,6 +206,35 @@ def same_file(fstate: dict[str, Any], st: os.stat_result) -> bool:
 
 
 CachedLookup = Callable[[str, os.stat_result, int, int | None, Any], CachedChunk | None]
+
+
+def tail_fingerprint(lines: Sequence[bytes]) -> list[Any] | None:
+    """[length, digest] of the end of the last complete line just consumed, else None. The bytes
+    immediately before a saved offset, so a later scan can tell that they are still there."""
+    if not lines:
+        return None
+    tail = lines[-1][-TAIL_BYTES:]
+    return [len(tail), hashlib.sha256(tail).hexdigest()[:16]]
+
+
+def tail_matches(path: str, entry: dict[str, Any]) -> bool:
+    """Do the bytes before the entry's offset still match its fingerprint? True for an entry saved
+    before fingerprints existed (nothing to compare) or with no consumed bytes. A fingerprint that
+    cannot be read back is a mismatch: the file is re-read, which the sink's dedup makes safe."""
+    off = safe_int(entry.get("off"))
+    tail = entry.get("tail")
+    if off <= 0 or tail is None:
+        return True
+    try:
+        length, digest = tail
+        if type(length) is not int or not 0 < length <= off or not isinstance(digest, str):
+            return False
+        with open(path, "rb") as fh:
+            fh.seek(off - length)
+            data = fh.read(length)
+    except (TypeError, ValueError):
+        return False
+    return len(data) == length and hashlib.sha256(data).hexdigest()[:16] == digest
 
 
 def changed_files(paths: Iterable[str], files: dict[str, Any], fresh: Callable[[os.stat_result], Any],
@@ -234,10 +269,15 @@ def changed_files(paths: Iterable[str], files: dict[str, Any], fresh: Callable[[
                     continue
                 end_offset = bound[1]
             entry = files.get(path) or {}
+            size = st.st_size if end_offset is None else end_offset
             restart = bool(entry) and not same_file(entry, st)
+            # Same inode and at least as long is not proof of the same content: a file rewritten in
+            # place can regrow past the old offset between two scans. Compare the bytes before the
+            # offset when there is something new to read from it.
+            if entry and not restart and size > safe_int(entry.get("off")):
+                restart = not tail_matches(path, entry)
             prev = fresh(st) if restart or not entry else entry
             off = safe_int(prev.get("off"))
-            size = st.st_size if end_offset is None else end_offset
             if size <= off and not restart and not (revisit and revisit(prev)):
                 continue
             hit = cached(path, st, off, end_offset, prev) if cached and off < size else None
@@ -290,6 +330,8 @@ def file_batches(name: str, paths: Iterable[str], files: dict[str, Any],
             events: Sequence[Row] = lines.rows
         else:
             cur["off"] = new_off
+            if (tail := tail_fingerprint(lines)) is not None:
+                cur["tail"] = tail
             before = skipped.copy()
             events = chunk_rows(path, cur, off, lines, skipped)
             fingerprint, keep = pending.pop((path, off), ("", False))

@@ -281,15 +281,39 @@ def _revision_sources(attrs: dict[str, Any]) -> set[str]:
     return set(sources)
 
 
+_SNAPSHOT_COUNTS = ("tool_calls", "tool_errors")      # always compared; an absent one is 0
+_SNAPSHOT_GROWING = ("max_identical_run", "message_count", "hook_blocks")   # compared when stored
+_SNAPSHOT_FLAGS = ("retry_flag", "runaway_flag")      # only ever turn on as a turn grows
+
+
+def _count(value: object) -> int | None:
+    return value if type(value) is int and value >= 0 else None
+
+
 def _snapshot_covers(old: dict[str, Any], new: dict[str, Any]) -> bool:
-    """A shorter or divergent scan cannot replace a more complete turn snapshot."""
+    """A shorter or divergent scan cannot replace a more complete turn snapshot: its sources
+    contain the stored ones, and no aggregate the stored snapshot has is smaller in it. Anything
+    malformed fails closed. duration_ms is left out: it measures timestamps, not completeness."""
     sources = _revision_sources(new)
     if "revision_sources" in old and not _revision_sources(old) <= sources:
         return False
-    for key in ("tool_calls", "tool_errors"):
-        before, after = old.get(key, 0), new.get(key, 0)
-        if type(before) is not int or type(after) is not int or after < before:
+    for key in _SNAPSHOT_COUNTS + _SNAPSHOT_GROWING:
+        if key not in old and key not in _SNAPSHOT_COUNTS:
+            continue
+        before, after = _count(old.get(key, 0)), _count(new.get(key, 0))
+        if before is None or after is None or after < before:
             return False
+    for key in _SNAPSHOT_FLAGS:
+        if old.get(key) is True and new.get(key) is not True:
+            return False
+    if "by_tool" in old:
+        before_tools, after_tools = old["by_tool"], new.get("by_tool")
+        if not isinstance(before_tools, dict) or not isinstance(after_tools, dict):
+            return False
+        for tool, before in before_tools.items():
+            after = _count(after_tools.get(tool, 0))
+            if _count(before) is None or after is None or after < before:
+                return False
     return True
 
 

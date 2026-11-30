@@ -90,3 +90,34 @@ def test_literal_free_text_skips_regexes_that_cannot_match(monkeypatch) -> None:
     assert policy.redact("ordinary cache output") == "ordinary cache output"
     assert not {"email", "url_credentials", "assignment", "jwt", "github_pat"} & set(visited)
     assert policy.redact("a.b@example.test token:secret") == "[redacted] token:[redacted]"
+
+
+def test_a_quoted_secret_is_redacted_whole_even_when_it_has_spaces() -> None:
+    for text, secret in (
+            ('password = "correct horse battery staple" next', "horse"),
+            ("password: 'correct horse battery staple' next", "horse"),
+            ('export DB_PASSWORD="two words" && run', "words"),
+            ('token="a \\"quoted\\" part" x', "part"),
+            ("secret = 'it''s fine'", "fine")):
+        out = clean_text(text)
+        assert secret not in out and "[redacted]" in out, (text, out)
+    assert clean_text('password: "a b" tail') == "password: [redacted] tail"
+    assert clean_text("password='a b' tail") == "password=[redacted] tail"
+
+
+def test_an_unterminated_quote_redacts_to_the_end_of_the_line() -> None:
+    assert clean_text('password="never closed\nnext line') == "password=[redacted]\nnext line"
+
+
+def test_bare_values_still_end_at_whitespace() -> None:
+    assert clean_text("password=hunter2 then more words") == "password=[redacted] then more words"
+    assert clean_text('password: hunter2 and "quoted" text') == (
+        'password: [redacted] and "quoted" text')
+
+
+def test_quoted_values_stay_fast() -> None:
+    start = time.monotonic()
+    for run in ('password="' * 50_000, "token='" + "a " * 100_000, 'secret="\\' * 50_000,
+                'password=" ' * 50_000):
+        clean_text(run)
+    assert time.monotonic() - start < 10
