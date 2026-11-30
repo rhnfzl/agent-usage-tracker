@@ -1,4 +1,5 @@
-"""Read normalized usage in a ledger window without writing state or contacting a sink."""
+"""Read normalized usage in a ledger window without writing watermarks or contacting a sink.
+Parsed chunks of settled logs are kept in the usage cache (collectors/usage_cache.py)."""
 
 from __future__ import annotations
 
@@ -11,6 +12,7 @@ from typing import Callable, Literal, Sequence, TypedDict
 
 from . import diagnostics
 from .collectors import REGISTRY
+from .collectors.usage_cache import usage_reads
 from .config import AutError, Config, ledger_zone
 from .event import UsageEvent, parse_ts
 from .pricing import default_price_path, read_price_snapshot
@@ -154,7 +156,7 @@ def _source_usage(cfg: Config, name: str, window_start: datetime, window_end: da
     seen: set[str] = set()
     failed: set[str] = set()
     first = latest = None
-    with diagnostics.capture() as observed:
+    with diagnostics.capture() as observed, usage_reads():
         try:
             for rows, advance in _one_shot_batches(name, cfg, {}, failed, {"usage"}):
                 for row in rows:

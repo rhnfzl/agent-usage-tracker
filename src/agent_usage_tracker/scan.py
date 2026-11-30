@@ -15,6 +15,7 @@ from typing import Any, Callable, Iterator, Sequence, TextIO, TypedDict
 
 from . import diagnostics
 from .collectors import REGISTRY, Collect, drain
+from .collectors.usage_cache import usage_reads
 from .config import Config
 from .event import (ActivityEvent, Batch, CollectorUnavailable, Row, TimeInterval, UsageEvent,
                     parse_ts, valid_ts)
@@ -337,20 +338,21 @@ def run_export(cfg: Config, agents: Sequence[str], out: TextIO) -> tuple[int, in
         # has no ON CONFLICT to fall back on, so a session stored under two project paths would
         # land twice in the target table. See the note in run_scan.
         seen: set[str] = set()
-        for events, advance_watermark in _one_shot_batches(name, cfg, {}, failed, {"usage"}):
-            for e in events:
-                if not isinstance(e, UsageEvent):   # the CSV is agents.usage_event only
-                    continue
-                if not valid_ts(e.ts):
-                    skipped += 1
-                    continue
-                if e.event_id in seen:
-                    continue
-                seen.add(e.event_id)
-                d = e.to_dict()
-                writer.writerow(["" if d[c] is None else d[c] for c in COLUMNS])
-                n += 1
-            advance_watermark()           # so the next pass continues past the cap
+        with usage_reads():
+            for events, advance_watermark in _one_shot_batches(name, cfg, {}, failed, {"usage"}):
+                for e in events:
+                    if not isinstance(e, UsageEvent):   # the CSV is agents.usage_event only
+                        continue
+                    if not valid_ts(e.ts):
+                        skipped += 1
+                        continue
+                    if e.event_id in seen:
+                        continue
+                    seen.add(e.event_id)
+                    d = e.to_dict()
+                    writer.writerow(["" if d[c] is None else d[c] for c in COLUMNS])
+                    n += 1
+                advance_watermark()           # so the next pass continues past the cap
     return n, skipped, failed
 
 

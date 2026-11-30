@@ -133,6 +133,7 @@ Files aut keeps on this machine:
 | `repo_key.salt`, `outcomes_cache.json` | next to the state file |
 | `state.corrupt` | next to the state file: a copy of a corrupt `state.json`, kept before aut starts clean. A `state.json` aut has no permission to read stops the run instead and is left as it is |
 | `state.lock` | next to the state file: an empty file, the advisory lock for one short watermark save, so overlapping `scan` and `label` runs keep each other's watermarks |
+| `usage-cache.sqlite3` | next to the state file (`AUT_USAGE_CACHE` sets another path, `off` disables it). `summary`, `overview` and `export` keep the usage rows parsed from log chunks unchanged for 10 minutes, so later reports parse only new or changed logs. It holds the same fields as `aut export` plus session IDs, and log paths. Deleting it is safe: the next report parses every log again |
 | `model_prices.json` | next to `config.toml`. Summary reads this file offline. Use `aut summary --prices FILE` to choose another local file |
 | `label.json` | next to `config.toml` |
 | `label-local.json` | next to `config.toml`; saved provisional local recipes, member revisions, coefficients, and cutoffs |

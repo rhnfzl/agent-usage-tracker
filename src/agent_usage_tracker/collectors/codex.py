@@ -15,6 +15,7 @@ persisted so resuming from a byte offset keeps the right attribution across scan
 from __future__ import annotations
 
 import glob
+import json
 import os
 from collections import Counter
 from datetime import datetime, timezone
@@ -32,8 +33,8 @@ from .activity_common import (Link, TurnAgg, add_call, best_effort, blank_tool_t
                               first_record, human_event, ms_between, record_commits, text_of,
                               result_status, turn_attrs)
 from .commits import commit_call, commit_dir, commit_shas
-from ._util import (MALFORMED_RECORD, count_field, dict_or_empty, file_batches, project_name,
-                    safe_int, str_or_none)
+from ._util import (MALFORMED_RECORD, count_field, dict_or_empty, file_batches, listed,
+                    project_name, safe_int, str_or_none)
 
 NAME = "codex"
 # The watermark's format. Older state is upgraded once by _upgrade_state; delete a step from there
@@ -595,7 +596,7 @@ def _trim_state(cur: FileState) -> None:
 
 def collect(cfg: Config, wm: dict[str, Any]) -> Iterator[Batch]:
     # The discovered files decide: a home can hold archived_sessions with no sessions/ at all.
-    paths = session_files(cfg.home)
+    paths = listed(str(cfg.home), lambda: session_files(cfg.home))
     if not paths:
         return
     keys = RepoKeys(cfg.repo_key_salt)
@@ -611,4 +612,5 @@ def collect(cfg: Config, wm: dict[str, Any]) -> Iterator[Batch]:
         _trim_state(cur)
         return events
 
-    yield from file_batches(NAME, paths, wm["files"], _fresh_state, chunk_rows)
+    yield from file_batches(NAME, paths, wm["files"], _fresh_state, chunk_rows,
+                            context=json.dumps(sorted((k, v.isoformat()) for k, v in imports.items())))
