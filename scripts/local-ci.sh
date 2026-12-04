@@ -51,7 +51,10 @@ cleanup() {
 }
 
 make_scratch() {
-    scratch=$(mktemp -d "${TMPDIR:-/tmp}/aut-local-ci.XXXXXX")
+    # A .noindex folder is skipped by Spotlight, which otherwise indexes every test file as it is made.
+    local parent=${TMPDIR:-/tmp}/aut.noindex
+    mkdir -p "$parent"
+    scratch=$(mktemp -d "$parent/r.XXXXXX")
     trap cleanup EXIT
     trap 'exit 130' INT
     trap 'exit 143' TERM
@@ -120,7 +123,8 @@ check() {
     docker info --format '{{.ServerVersion}}' >/dev/null || die "start Docker for the scratch database"
     make_scratch
     unset AUT_TEST_PG_DSN
-    mkdir "$scratch/git-template"
+    mkdir "$scratch/git-template" "$scratch/t"
+    export TMPDIR="$scratch/t"       # tests' temporary files stay inside the unindexed scratch
     # The tests create temporary repos and install any hooks they exercise.
     export GIT_TEMPLATE_DIR="$scratch/git-template"
 
