@@ -111,3 +111,12 @@ def test_agent_text_uses_only_local_ci_modes_that_exist(path):
         if span.startswith("./scripts/local-ci.sh "):
             mode = span.split()[1]
             assert mode in _local_ci_modes(), f"{span!r}: local-ci.sh has no {mode!r} mode"
+
+
+@pytest.mark.parametrize("path", _command_docs(), ids=lambda p: p.relative_to(ROOT).as_posix())
+def test_docs_name_only_repo_files_that_exist(path):
+    # Paths into this repo's own trees. Runtime paths and the separate sink repo's scripts are skipped.
+    for span in _spans(path):
+        if " " not in span and span.startswith(("src/", "tests/", "packaging/")) \
+                and REPO_PATH.fullmatch(span):
+            assert (ROOT / span).exists(), f"{path.name} names a missing file {span!r}"

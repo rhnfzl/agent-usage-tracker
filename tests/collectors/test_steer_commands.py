@@ -38,6 +38,14 @@ from test_collectors import _cfg, _drain, _write_jsonl
     ("<command-message>loop</command-message>\n<command-name>/loop</command-name>\n"
      "<command-args>heartbeat</command-args>", True),
     ("<command-message>pr-babysit</command-message>", True),
+    # the stored form without its name tag is still the command the message names
+    ("<command-message>clear</command-message>", False),
+    ("<command-message>/usage</command-message>", False),
+    # args in the other order, and a tag only counts at the front
+    ("<command-args>keep tests</command-args>\n<command-name>/compact</command-name>", True),
+    ("<command-name>/compact</command-name>\n<command-args></command-args>\n"
+     "<command-args>keep tests</command-args>", False),
+    ("<command-name>/clear</command-name>\n<command-args>x</command-args>", False),
 ])
 def test_counts_as_steer(text, steer):
     assert counts_as_steer(text) is steer

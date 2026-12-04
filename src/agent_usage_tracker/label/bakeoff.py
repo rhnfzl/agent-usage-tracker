@@ -34,7 +34,7 @@ from .backends import (MODELS, BackendUnavailable, Encoder, encoder_path, featur
                        make_backend, short_name)
 from .core import (Backend, Choice, Request, calibrate, choice_path, fit_platt, fit_tau,
                    fit_temperature, read_choices, softmax, top_label)
-from .evalset import (FLOORS, FOLDS, append_jsonl, eval_path, final_test, fold, gold_latest,
+from .evalset import (FLOORS, FOLDS, append_jsonl, appender, eval_path, final_test, fold, gold_latest,
                       in_encoder_train_split, read_jsonl, scores_path, silver_by_unit, stratum,
                       window_units)
 from .tasks import TASKS, Source
@@ -197,16 +197,17 @@ def _score(backend: Backend, reqs: Sequence[Request],
     cached = {(r["unit_id"], r.get("input_hash")): r["dist"] for r in read_jsonl(p)}
     saved: dict[str, Dist] = {}
     times = []
-    for r in reqs:
-        digest = hashlib.sha256(json.dumps(asdict(r), sort_keys=True,
-                                           allow_nan=False).encode()).hexdigest()
-        if (r.unit_id, digest) in cached:
-            saved[r.unit_id] = cached[r.unit_id, digest]
-        else:
-            t0 = time.monotonic()
-            saved[r.unit_id] = backend.distribution(r)
-            times.append(time.monotonic() - t0)
-            append_jsonl(p, {"unit_id": r.unit_id, "input_hash": digest, "dist": saved[r.unit_id]})
+    with appender(p) as append:     # one open for the run, a row on disk after every decision
+        for r in reqs:
+            digest = hashlib.sha256(json.dumps(asdict(r), sort_keys=True,
+                                               allow_nan=False).encode()).hexdigest()
+            if (r.unit_id, digest) in cached:
+                saved[r.unit_id] = cached[r.unit_id, digest]
+            else:
+                t0 = time.monotonic()
+                saved[r.unit_id] = backend.distribution(r)
+                times.append(time.monotonic() - t0)
+                append({"unit_id": r.unit_id, "input_hash": digest, "dist": saved[r.unit_id]})
     warm = times[1:]
     if prev and prev.get("n_timed", 0) >= len(warm):
         return saved, {k: prev.get(k) for k in ("s_per_decision", "load_s", "peak_mb", "n_timed")}
@@ -244,9 +245,15 @@ def evaluate(task: str, backend: Backend, items: Sequence[_Item], precision: flo
     split = [([i for i in every if folds[i] != k], [i for i in every if folds[i] == k])
              for k in range(FOLDS)]
 
+    fitted: dict[tuple[str, tuple[int, ...]], dict[str, Any]] = {}
+
     def fit(kind: str, on: Iterable[int]) -> dict[str, Any]:
-        on = list(on)
-        return _fit_calibration(kind, [raws[i] for i in on], [golds[i] for i in on], labels[0])
+        # The same fold is fitted for the pick and again for its thresholds: fit it once.
+        rows = tuple(on)
+        if (kind, rows) not in fitted:
+            fitted[kind, rows] = _fit_calibration(
+                kind, [raws[i] for i in rows], [golds[i] for i in rows], labels[0])
+        return fitted[kind, rows]
 
     def out_of_fold(kind: str) -> list[Dist]:
         out: list[Dist] = [{}] * len(reqs)

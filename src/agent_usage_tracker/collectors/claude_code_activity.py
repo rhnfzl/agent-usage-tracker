@@ -32,17 +32,29 @@ CONTROL_COMMANDS = frozenset({
     "/effort", "/exit", "/export", "/login", "/logout", "/low-priority", "/mcp", "/model",
     "/pause", "/plugin", "/reload-plugins", "/usage", "/usage-credits",
 })
-_COMMAND_NAME = re.compile(r"<command-name>([^<]*)</command-name>")
-_COMMAND_ARGS = re.compile(r"<command-args>(.*?)</command-args>", re.S)
+# Claude stores a slash command as leading tags: <command-message>, <command-name> and
+# <command-args>, in either order. Only these leading tags count. A tag of the same name in the
+# arguments or the text after them is part of what was typed.
+_COMMAND_TAG = re.compile(r"\s*<(command-message|command-name|command-args)>(.*?)</\1>", re.S)
+
+
+def _stored_command(text: str) -> tuple[str, str]:
+    tags: dict[str, str] = {}
+    pos = 0
+    while (m := _COMMAND_TAG.match(text, pos)) and m.group(1) not in tags:
+        tags[m.group(1)] = m.group(2)
+        pos = m.end()
+    name = tags.get("command-name", "").strip()
+    if not name and tags.get("command-message", "").strip():
+        name = "/" + tags["command-message"].strip().lstrip("/")    # a stored form without its name
+    return name, tags.get("command-args", "")
 
 
 def _command(text: str) -> tuple[str, str] | None:
     """(name, args) of a slash command, from Claude's stored form (`<command-name>` tags) or the
     typed form (`/name args`); None when the text is not a slash command."""
     if text.startswith(("<command-name>", "<command-message>")):
-        name = _COMMAND_NAME.search(text)
-        args = _COMMAND_ARGS.search(text)
-        return (name.group(1).strip() if name else "", args.group(1) if args else "")
+        return _stored_command(text)
     if text.startswith("/"):
         head, _, rest = text.partition(" ")
         return head.strip(), rest

@@ -18,9 +18,10 @@ import os
 import random
 import re
 from collections import defaultdict
+from contextlib import contextmanager
 from datetime import date, datetime, timedelta, tzinfo
 from pathlib import Path
-from typing import Any, Callable, TypeVar
+from typing import Any, Callable, Iterator, TypeVar
 
 from ..config import LABEL_DAYS, AutError, Config, ledger_zone, record_zone_ok
 from ..state import atomic_write_text, parse_record
@@ -61,11 +62,22 @@ def read_jsonl(p: Path) -> list[dict[str, Any]]:
     return [o for line in lines if (o := parse_record(line)) is not None]
 
 
-def append_jsonl(p: Path, row: dict[str, Any]) -> None:
+@contextmanager
+def appender(p: Path) -> Iterator[Callable[[dict[str, Any]], None]]:
+    """append(row) for many rows on one open file. Every row is flushed as it is written, so a
+    crash loses at most the row being written, as with append_jsonl."""
     p.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)  # private, as write_jsonl's is
     with os.fdopen(fd, "a", encoding="utf-8") as fh:
-        fh.write(json.dumps(row, sort_keys=True) + "\n")
+        def append(row: dict[str, Any]) -> None:
+            fh.write(json.dumps(row, sort_keys=True) + "\n")
+            fh.flush()
+        yield append
+
+
+def append_jsonl(p: Path, row: dict[str, Any]) -> None:
+    with appender(p) as append:
+        append(row)
 
 
 def write_jsonl(p: Path, rows: list[dict[str, Any]]) -> None:
