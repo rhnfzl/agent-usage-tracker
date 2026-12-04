@@ -29,9 +29,7 @@ For a full test run with the same three workers as CI:
 uv run --no-sync pytest -q -n 3 --dist worksteal --max-worker-restart=0 --durations=15
 ```
 
-The [CI workflow](../.github/workflows/ci.yml) tests Linux, macOS, and Windows across supported Python versions.
-It also checks Ruff, mypy, the sink SQL, and the Compose configuration.
-The `CI required` check passes once all validation jobs succeed.
+The [CI workflow](../.github/workflows/ci.yml) defines the hosted checks. The `CI required` check passes once all of them succeed.
 In GitHub's branch protection for `main`, require a pull request and the `CI required` check from GitHub Actions.
 Require branches to be up to date before merging, and apply the rule to administrators.
 CI also runs on `main` to verify the landed commit.
@@ -48,7 +46,7 @@ Run these commands on macOS or Linux with `uv`, Docker Compose, `psql`, and Perl
 ```
 
 `quick` runs Ruff. `check` runs Ruff, mypy, the two suite time zones, the MCP suite, and the SQL and Compose checks.
-These checks run concurrently. The preflight reserves cores for other checks and uses up to six pytest workers per time zone.
+These checks run concurrently. The preflight reserves cores for other checks and uses up to eight pytest workers per time zone.
 Set `AUT_CI_WORKERS` to lower the worker count per time zone if the machine is busy.
 It uses a disposable TimescaleDB container on a random loopback port.
 The preflight defaults to Python 3.11. Set `AUT_CI_PYTHON` to test another supported version.

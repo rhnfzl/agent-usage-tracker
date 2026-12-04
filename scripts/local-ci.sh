@@ -108,7 +108,7 @@ check() {
         # Split the cores between time zones and leave capacity for the other checks.
         workers=$(( (cores - 2) / 2 ))
         if (( workers < 1 )); then workers=1; fi
-        if (( workers > 6 )); then workers=6; fi
+        if (( workers > 8 )); then workers=8; fi
     fi
     [[ $workers =~ ^[1-9][0-9]*$ ]] || die "AUT_CI_WORKERS must be a positive integer"
     if [[ -n ${DOCKER_CONTEXT:-} ]]; then

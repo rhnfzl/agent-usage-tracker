@@ -217,9 +217,13 @@ def fit_temperature(dists: list[dict[str, Any]], golds: list[str], lo: float = 0
     if not dists:
         return 1.0
 
+    # The logs and the gold's position do not depend on T, so take them out of the search loop.
+    fixed = [([math.log(max(p, 1e-12)) for p in d.values()], {k: i for i, k in enumerate(d)}[g])
+             for d, g in zip(dists, golds)]
+
     def nll(lt: float) -> float:
         t = math.exp(lt)
-        return -sum(math.log(max(temper(d, t)[g], 1e-12)) for d, g in zip(dists, golds))
+        return -sum(math.log(max(softmax([x / t for x in logs])[at], 1e-12)) for logs, at in fixed)
 
     a, b, r = math.log(lo), math.log(hi), (math.sqrt(5) - 1) / 2
     for _ in range(80):
