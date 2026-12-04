@@ -23,6 +23,14 @@ def private_state(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def no_real_client_homes(monkeypatch):
+    """A session's CLAUDE_CONFIG_DIR, CODEX_HOME or PI_CODING_AGENT_DIR beats a test's tmp home, so
+    hook setup tests once wrote a tmp aut path into the real settings. Tests that need one set it."""
+    for variable in ("CLAUDE_CONFIG_DIR", "CODEX_HOME", "PI_CODING_AGENT_DIR"):
+        monkeypatch.delenv(variable, raising=False)
+
+
+@pytest.fixture(autouse=True)
 def _sink_has_no_repo_keys(monkeypatch):
     """A scan with no salt file asks the sink whether this machine already has repo keys
     (repo_keys.require_readable_salt). The tests' DSNs reach no sink: answer "none". A test of that
