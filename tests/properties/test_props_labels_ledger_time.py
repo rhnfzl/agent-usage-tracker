@@ -594,10 +594,17 @@ def test_episode_day_window_never_runs_past_the_rebuilt_days(machine, since, ago
     ready = None if lag is None else now - timedelta(minutes=lag)
     with machine_zone(machine):
         start, until = run._day_window(name, {}, since, now, ready=ready, tz=ZoneInfo(machine))
-        today = datetime.combine(now.astimezone().date(), datetime.min.time()).astimezone()
+        zone = ZoneInfo(machine)
+
+        def midnight(moment: datetime) -> datetime:
+            # Where a zone skips midnight (Havana's spring forward), the day starts at 01:00.
+            # The platform's own conversion lands an hour before that, on the previous day.
+            return datetime.combine(moment.astimezone().date(), datetime.min.time(), zone)
+
+        today = midnight(now)
         assert until >= start
         if ready is None:
             assert until == start
         else:
-            rebuilt = datetime.combine(ready.astimezone().date(), datetime.min.time()).astimezone()
+            rebuilt = midnight(ready)
             assert until <= max(start, rebuilt) and until <= max(start, today)
