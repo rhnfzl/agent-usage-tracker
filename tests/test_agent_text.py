@@ -84,9 +84,6 @@ def test_agent_text_pins_no_commit(path):
     assert not COMMIT_ID.search(path.read_text(encoding="utf-8")), "pinned commit ids rot"
 
 
-# Planning notes for work that is not built yet. They name commands the CLI does not have.
-UNBUILT_PLANS = ("docs/superpowers/",)
-
 
 @cache
 def _cli_subcommands() -> frozenset[str]:
@@ -98,7 +95,7 @@ def _cli_subcommands() -> frozenset[str]:
 def _command_docs() -> list[Path]:
     docs = [ROOT / "README.md", ROOT / "DEPLOY.md", ROOT / "CONTRACT.md", *AGENT_TEXT]
     docs += sorted((ROOT / "docs").rglob("*.md")) + sorted((ROOT / "packaging").rglob("*.md"))
-    return [p for p in docs if not p.relative_to(ROOT).as_posix().startswith(UNBUILT_PLANS)]
+    return docs
 
 
 @pytest.mark.parametrize("path", _command_docs(), ids=lambda p: p.relative_to(ROOT).as_posix())
