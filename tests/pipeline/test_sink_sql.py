@@ -33,6 +33,7 @@ from agent_usage_tracker.config import DEFAULT_LEDGER_TZ, AutError, Config
 from agent_usage_tracker.event import (ActivityEvent, EventSession, TimeInterval,
                                        UsageEvent)
 from agent_usage_tracker.label import run as label_run
+from agent_usage_tracker.label import tasks as label_tasks
 from agent_usage_tracker.label.context import AGENTS as CONTEXT_AGENTS
 from agent_usage_tracker.label.tasks import Source
 from agent_usage_tracker.sink import check_ledger_zone, connect, write_many
@@ -460,6 +461,28 @@ def test_episode_watermark_matches_every_bounded_schedule(dsn, record_episode_sc
             assert source.episodes_ready() == expected, " → ".join(prefix)
 
 
+# The rebuild cutoff is the rebuild's start. Counting a scan that finished after the rebuild began
+# as covered lets label progress advance too early.
+REBUILD_CUTOFF = "rebuilt AS (SELECT max(started_at) AS started_at"
+MUTANT_CUTOFF = "rebuilt AS (SELECT max(finished_at) AS started_at"
+
+
+def test_mutated_rebuild_cutoff_fails_the_model(dsn, record_episode_scans, monkeypatch):
+    shipped = label_tasks._sql
+    mutated = []
+
+    def with_finish_cutoff(dsn_, sql, params):
+        if REBUILD_CUTOFF in sql:
+            mutated.append(sql)
+            sql = sql.replace(REBUILD_CUTOFF, MUTANT_CUTOFF)
+        return shipped(dsn_, sql, params)
+
+    monkeypatch.setattr(label_tasks, "_sql", with_finish_cutoff)
+    with pytest.raises(AssertionError):
+        test_episode_watermark_matches_every_bounded_schedule(dsn, record_episode_scans)
+    assert mutated, "the readiness query no longer has the cutoff this test mutates"
+
+
 def test_label_cli_waits_for_a_rebuild_to_cover_the_scan(record_episode_scans, tmp_path):
     new_machine, record = record_episode_scans
     machine = new_machine()
@@ -642,8 +665,9 @@ def test_mature_outcome_runner_reads_and_rechecks_real_episode_rows(
             assert result["rows"] == 0 and scored == [str(eid)]
 
 
-def test_refresh_receipt_spans_the_episode_rebuild(dsn):
-    job = (SINK_STACK / "sql" / "refresh.sql").read_text(encoding="utf-8").splitlines()
+def _refresh_receipt_interval(dsn, job):
+    """Run the refresh lines; return (before, observed, started, finished) for its receipt, where
+    `observed` is when the episode table was truncated."""
     with connect(dsn) as conn:
         conn.execute("CREATE TEMP TABLE rebuild_probe (observed_at timestamptz)")
         conn.execute("""
@@ -668,7 +692,24 @@ def test_refresh_receipt_spans_the_episode_rebuild(dsn):
         ).fetchall()
         conn.rollback()
     [(started, finished)] = receipts
+    return before, observed, started, finished
+
+
+def test_refresh_receipt_spans_the_episode_rebuild(dsn):
+    job = (SINK_STACK / "sql" / "refresh.sql").read_text(encoding="utf-8").splitlines()
+    before, observed, started, finished = _refresh_receipt_interval(dsn, job)
     assert before <= started <= observed < finished
+
+
+def test_mutated_receipt_start_fails_the_refresh_interval(dsn):
+    # The receipt must start when the rebuild started, not when the receipt is written.
+    job = (SINK_STACK / "sql" / "refresh.sql").read_text(encoding="utf-8").splitlines()
+    mutant = [line.replace("VALUES ('sink', 'episode_link', refresh_started_at, clock_timestamp()",
+                           "VALUES ('sink', 'episode_link', clock_timestamp(), clock_timestamp()")
+              for line in job]
+    assert mutant != job, "the receipt INSERT changed: update this mutation"
+    before, observed, started, finished = _refresh_receipt_interval(dsn, mutant)
+    assert not before <= started <= observed < finished
 
 
 def test_refresh_deletes_claude_code_relogs_and_keeps_other_duplicates(dsn):
