@@ -53,3 +53,10 @@ def test_pytest_entrypoint_preserves_ci_collection(module_entrypoint):
     else:
         assert result.returncode == pytest.ExitCode.OK, result.stdout + result.stderr
         assert "test_scoped_code_effect_requires_positive_delta_and_quality" in result.stdout
+
+
+def test_local_preflight_keeps_the_speedups_that_hold_it_under_a_minute():
+    # Each one cut the run by a measurable share on macOS; losing one silently brings the budget back.
+    assert "aut.noindex" in LOCAL_CI, "scratch must stay where Spotlight does not index it"
+    assert "xcrun --find git" in LOCAL_CI, "the real git must come before the /usr/bin/git shim"
+    assert 'export TMPDIR="$scratch/t"' in LOCAL_CI, "tests' temp files belong in that scratch"
