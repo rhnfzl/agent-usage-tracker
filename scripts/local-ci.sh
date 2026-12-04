@@ -123,7 +123,16 @@ check() {
     docker info --format '{{.ServerVersion}}' >/dev/null || die "start Docker for the scratch database"
     make_scratch
     unset AUT_TEST_PG_DSN
-    mkdir "$scratch/git-template" "$scratch/t"
+    mkdir "$scratch/git-template" "$scratch/t" "$scratch/bin"
+    # On macOS /usr/bin/git is a shim that starts the real git, so every call costs two process
+    # launches and the tests make thousands. Put the real binary first on PATH.
+    local real_git
+    if real_git=$(xcrun --find git 2>/dev/null) && [[ -x $real_git ]]; then
+        ln -s "$real_git" "$scratch/bin/git"
+        export GIT_EXEC_PATH
+        GIT_EXEC_PATH=$(env -u GIT_EXEC_PATH "$real_git" --exec-path)
+        export PATH="$scratch/bin:$PATH"
+    fi
     export TMPDIR="$scratch/t"       # tests' temporary files stay inside the unindexed scratch
     # The tests create temporary repos and install any hooks they exercise.
     export GIT_TEMPLATE_DIR="$scratch/git-template"
@@ -173,14 +182,22 @@ monotonic_seconds() {
 }
 
 check_with_budget() {
-    local start end
+    local start end load cores
+    # The load before the run is other processes' load; during the run it includes our own workers.
+    load=$(uptime | sed -E 's/.*load averages?: *//; s/,/ /g' | awk '{print $1}')
+    cores=$(getconf _NPROCESSORS_ONLN)
     start=$(monotonic_seconds)
     # The check owns its scratch directory. Its EXIT trap runs before we read the end time.
     (check)
     end=$(monotonic_seconds)
-    LC_ALL=C awk -v start="$start" -v end="$end" 'BEGIN {
+    # The load is context for a slow run, not an excuse: the limit stays 60 seconds.
+    LC_ALL=C awk -v start="$start" -v end="$end" -v load="$load" -v cores="$cores" 'BEGIN {
         elapsed = end - start
-        printf "Local preflight took %.3fs (limit 60s)\n", elapsed
+        printf "Local preflight took %.3fs (limit 60s; load %s on %s cores before the run)\n",
+            elapsed, load, cores
+        if (elapsed > 60 && load + 0 > cores / 2)
+            print "The machine was busy: other processes use more than half the cores. " \
+                  "Re-run when it is idle; this does not change the limit."
         exit (elapsed > 60)
     }' || die "local preflight exceeded 60 seconds"
     echo "Local preflight passed"
