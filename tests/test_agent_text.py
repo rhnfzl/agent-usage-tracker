@@ -84,6 +84,30 @@ def test_agent_text_pins_no_commit(path):
     assert not COMMIT_ID.search(path.read_text(encoding="utf-8")), "pinned commit ids rot"
 
 
+# Planning notes for work that is not built yet. They name commands the CLI does not have.
+UNBUILT_PLANS = ("docs/superpowers/",)
+
+
+@cache
+def _cli_subcommands() -> frozenset[str]:
+    text = "\n".join(p.read_text(encoding="utf-8")
+                     for p in (ROOT / "src" / "agent_usage_tracker").rglob("*.py"))
+    return frozenset(re.findall(r'add_parser\("([a-z0-9-]+)"', text))
+
+
+def _command_docs() -> list[Path]:
+    docs = [ROOT / "README.md", ROOT / "DEPLOY.md", ROOT / "CONTRACT.md", *AGENT_TEXT]
+    docs += sorted((ROOT / "docs").rglob("*.md")) + sorted((ROOT / "packaging").rglob("*.md"))
+    return [p for p in docs if not p.relative_to(ROOT).as_posix().startswith(UNBUILT_PLANS)]
+
+
+@pytest.mark.parametrize("path", _command_docs(), ids=lambda p: p.relative_to(ROOT).as_posix())
+def test_documented_aut_commands_exist(path):
+    # A doc that names a removed or renamed `aut` subcommand sends the reader to a dead end.
+    for command in re.findall(r"`aut ([a-z][a-z0-9-]*)", path.read_text(encoding="utf-8")):
+        assert command in _cli_subcommands(), f"{path.name} documents `aut {command}`"
+
+
 @pytest.mark.parametrize("path", AGENT_TEXT, ids=lambda p: p.relative_to(ROOT).as_posix())
 def test_agent_text_uses_only_local_ci_modes_that_exist(path):
     for span in _spans(path):
