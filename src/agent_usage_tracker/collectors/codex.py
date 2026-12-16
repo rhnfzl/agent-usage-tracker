@@ -24,7 +24,7 @@ from collections import Counter
 from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Generator, Iterator, NamedTuple, TypedDict
+from typing import Any, Callable, Generator, Iterator, NamedTuple, Sequence, TypedDict
 
 from ..config import Config
 from ..diagnostics import observe_client
@@ -39,6 +39,7 @@ from .activity_common import (Link, TurnAgg, add_call, best_effort, blank_tool_t
 from .commits import commit_call, commit_dir, commit_shas
 from ._util import (MALFORMED_RECORD, count_field, dict_or_empty, file_batches, listed,
                     project_name, raise_if_unreadable, safe_int, str_or_none, warn_skipped)
+from .usage_cache import CachedChunk, current_cache, settled, usage_rows
 
 NAME = "codex"
 # The watermark's format. Older state is upgraded once by _upgrade_state; delete a step from there
@@ -46,6 +47,7 @@ NAME = "codex"
 _STATE_V = 2
 # Lines read per chunk of a compressed archive: the same cap as a plain file's (_util._MAX_LINES).
 ARCHIVE_MAX_LINES = 50000
+_CLIENT = "codex_client"     # the usage cache's rows of rollout_client
 # One file's rows from its new lines: (path, its private watermark entry, offset read from,
 # the lines, the skipped counter).
 ChunkRows = Callable[[str, Any, int, list[bytes], Counter[str]], list[Row]]
@@ -154,11 +156,13 @@ def _archive_lines(path: str, start: int, max_lines: int) -> tuple[list[bytes], 
 
 
 def _archive_batches(paths: list[str], files: dict[str, Any], chunk_rows: ChunkRows,
-                     skipped: Counter[str], max_lines: int) -> Iterator[Batch]:
+                     skipped: Counter[str], max_lines: int, context: str) -> Iterator[Batch]:
     """Batches for compressed rollouts. An archive is immutable, so its entry is keyed by inode
     and compressed size, its offset counts decompressed bytes, and it is 'complete' once read to
     its end: a complete entry with the same identity is never decompressed again. These files do
-    not take part in the live-file snapshot (_util.file_snapshot): they cannot grow."""
+    not take part in the live-file snapshot (_util.file_snapshot): they cannot grow. Inside
+    usage_reads() a chunk comes from the cache, as in _util.file_batches."""
+    cache = current_cache()
     for path in paths:
         try:
             st = os.stat(path)
@@ -174,13 +178,25 @@ def _archive_batches(paths: list[str], files: dict[str, Any], chunk_rows: ChunkR
         cur: dict[str, Any] = copy.deepcopy(entry) if same else dict(_fresh_state(st))
         cur["csize"], cur["complete"] = st.st_size, False
         start = safe_int(cur.get("off"))
-        try:
-            lines, new_off, complete = _archive_lines(path, start, max_lines)
-        except OSError:
-            skipped["unreadable"] += 1
-            continue
-        cur["off"], cur["complete"] = new_off, complete
-        events = chunk_rows(path, cur, start, lines, skipped)
+        fingerprint = cache.fingerprint(NAME, context, path, st, start, None, cur) if cache else ""
+        hit = cache.get(NAME, path, start, fingerprint) if cache else None
+        events: Sequence[Row]
+        if hit is not None:
+            cur, events = hit.entry, hit.rows
+            skipped.update(hit.skipped)
+        else:
+            try:
+                lines, new_off, complete = _archive_lines(path, start, max_lines)
+            except OSError:
+                skipped["unreadable"] += 1
+                continue
+            cur["off"], cur["complete"] = new_off, complete
+            before = skipped.copy()
+            events = chunk_rows(path, cur, start, lines, skipped)
+            rows = usage_rows(events) if cache and settled(st) else None
+            if cache and rows is not None:
+                cache.put(NAME, path, start, fingerprint,
+                          CachedChunk(new_off, cur, skipped - before, rows))
 
         def advance_watermark(p: str = path, c: dict[str, Any] = cur) -> None:
             files[p] = c
@@ -658,6 +674,28 @@ def rollout_head(path: str) -> dict[str, Any] | None:
     return o if isinstance(o, dict) else None
 
 
+def rollout_client(path: str) -> dict[str, Any]:
+    """Who wrote a rollout, from its first record: `originator` and `client_sid`, {} when that is
+    no session_meta. Inside usage_reads() an unchanged rollout answers from the cache."""
+    cache, fingerprint, keep = current_cache(), "", False
+    if cache:
+        try:
+            st = os.stat(path)
+        except OSError:
+            return {}
+        fingerprint, keep = cache.fingerprint(_CLIENT, "", path, st, 0, None, None), settled(st)
+        if hit := cache.get(_CLIENT, path, 0, fingerprint):
+            return hit.entry
+    head = rollout_head(path)
+    payload = head.get("payload") if head and head.get("type") == "session_meta" else None
+    client = {"originator": payload.get("originator"),
+              "client_sid": payload.get("id") or payload.get("session_id")} \
+        if isinstance(payload, dict) else {}
+    if cache and keep and head:     # an unreadable rollout is tried again by the next report
+        cache.put(_CLIENT, path, 0, fingerprint, CachedChunk(0, client, Counter(), []))
+    return client
+
+
 def _prepare_import(path: str, cur: FileState, off: int, keys: RepoKeys,
                     imports: dict[str, datetime]) -> None:
     sid = (cur.get("meta") or {}).get("id")
@@ -734,9 +772,10 @@ def collect(cfg: Config, wm: dict[str, Any]) -> Iterator[Batch]:
         _trim_state(cur)
         return events
 
-    yield from file_batches(NAME, paths, wm["files"], _fresh_state, chunk_rows,
-                            context=json.dumps(sorted((k, v.isoformat()) for k, v in imports.items())))
+    context = json.dumps(sorted((k, v.isoformat()) for k, v in imports.items()))
+    yield from file_batches(NAME, paths, wm["files"], _fresh_state, chunk_rows, context=context)
     skipped: Counter[str] = Counter()
-    yield from _archive_batches(archives, wm["files"], chunk_rows, skipped, ARCHIVE_MAX_LINES)
+    yield from _archive_batches(archives, wm["files"], chunk_rows, skipped, ARCHIVE_MAX_LINES,
+                                context)
     warn_skipped(NAME, skipped)
     raise_if_unreadable(NAME, skipped)

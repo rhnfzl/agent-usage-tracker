@@ -8,8 +8,9 @@ rows, skip counts and resulting entry without opening the file. Only usage rows 
 cached read serves usage consumers only; scans and backfills never use it.
 
 The cache sits beside the watermark (AUT_USAGE_CACHE overrides the path, "off" disables it). It
-holds what export already writes: no prompt text or full paths beyond the log path itself. Any
-cache failure falls back to parsing, with one warning.
+holds what export already writes, and each log's saved read state as state.json does: its full
+working directory, client name, session and call ids and salted keys, never prompt text. Any cache
+failure falls back to parsing, with one warning.
 """
 
 from __future__ import annotations
@@ -87,7 +88,8 @@ def _decode(blob: bytes) -> CachedChunk:
 
 
 class UsageCache:
-    """One report's connection, opened on first use. Writes commit when the report's read ends.
+    """One report's connection, opened on first use. Each chunk commits on its own: an interrupted
+    report keeps its work, and a second report is not locked out of the cache.
     A report with nothing settled to keep creates no file."""
 
     def __init__(self, path: Path) -> None:
@@ -134,18 +136,12 @@ class UsageCache:
             assert db is not None
             db.execute("INSERT OR REPLACE INTO chunk VALUES (?, ?, ?, ?, ?)",
                        (name, path, off, fingerprint, _encode(chunk)))
+            db.commit()
         except (OSError, sqlite3.Error, ValueError, TypeError) as exc:
             self._fail(exc)
 
     def close(self) -> None:
-        if self._db is None:
-            return
-        try:
-            if not self._broken:
-                self._db.commit()
-        except sqlite3.Error as exc:
-            self._fail(exc)
-        finally:
+        if self._db is not None:
             self._db.close()
 
     def _fail(self, exc: Exception) -> None:
