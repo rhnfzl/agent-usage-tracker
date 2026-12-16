@@ -230,6 +230,31 @@ def test_signing_proxy_alternates_and_helpers_never_run(monkeypatch, world):
             srv.shutdown()
 
 
+def test_a_fetch_that_failed_in_the_pool_is_retried_alone(monkeypatch):
+    tries: list[str] = []
+    monkeypatch.setattr(og, "_fetch", lambda path: tries.append(path) or path == "ok"
+                        or (path == "slow" and tries.count(path) == 2))
+    clones = [oc.Clone(p, None, None, None) for p in ("ok", "slow", "dead")]
+    assert oc.fetch_clones(clones) == (2, 1)
+    assert sorted(tries) == ["dead", "dead", "ok", "slow", "slow"]
+    assert [bool(c.fetched_at) for c in clones] == [True, True, False]
+
+
+def test_resolve_shas_never_downloads_what_a_partial_clone_lacks(world):
+    """A partial clone asked its remote for every full sha it lacked: minutes per clone."""
+    with tempfile.TemporaryDirectory() as d:
+        work, s = world(Path(d))
+        origin, partial = Path(d) / "origin.git", Path(d) / "partial"
+        _g(origin, "config", "uploadpack.allowFilter", "true")
+        _g(origin, "config", "uploadpack.allowAnySHA1InWant", "true")
+        _g(Path(d), "clone", "-q", "--filter=blob:none", origin.as_uri(), str(partial))
+        later = _commit(work, "later.txt", "later\n", 1)
+        _g(work, "push", "-q", "origin", "HEAD:refs/heads/later")
+        clone = oc.Clone(str(partial), None, None, None)
+        held = og.resolve_shas(clone, [s["A"], later])
+        assert held is not None and set(held) == {s["A"]}, held
+
+
 def test_patch_id_failure_is_not_an_empty_answer(world):
     with tempfile.TemporaryDirectory() as d:
         work, s = world(Path(d))

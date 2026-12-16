@@ -15,6 +15,7 @@ import signal
 import subprocess  # nosec B404 # argv lists only, no shell in this module
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from glob import escape as glob_escape
 from glob import glob
@@ -27,18 +28,22 @@ DAY = 86400
 DECIDE_S = 14 * DAY          # undecided until day 14; also the revert and survival window
 FETCH_TIMEOUT_S = 30
 PATCH_ID_TIMEOUT_S = 600     # one clone's `git log -p | git patch-id`; a giant repo takes minutes
+WORKERS = 8                  # git and gh calls in flight at once
 BLAME_FILES = 30             # survival blames at most this many files per commit
 _REVERTS = re.compile(r"This reverts commit ([0-9a-f]{7,40})")
 _SKIP_DIRS = {"node_modules", ".venv", "venv", "__pycache__", ".git", ".tox"}
 _MAX_DEPTH = 6
+# A partial clone asks its remote for every full sha it lacks, one connection each.
+_LOCAL_ONLY = {"GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": ""}
 
 
-def run_git(path: str, *args: str, inp: str | None = None, timeout: float = 300) -> str | None:
+def run_git(path: str, *args: str, inp: str | None = None, timeout: float = 300,
+            env: dict[str, str] | None = None) -> str | None:
     """stdout of a git command, or None when it fails or times out."""
     try:
         r = subprocess.run(  # nosec B603 # no shell; refs and paths are vetted by the callers
             git_argv(path, *args), input=inp, capture_output=True, text=True,
-            errors="replace", timeout=timeout, env=git_env())
+            errors="replace", timeout=timeout, env={**git_env(), **(env or {})})
     except (OSError, subprocess.SubprocessError):
         return None
     return r.stdout if r.returncode == 0 else None
@@ -171,22 +176,25 @@ def _fetch(path: str) -> bool:
 
 
 def fetch_clones(clones: list[Clone]) -> tuple[int, int]:
-    """`git fetch` each clone, FETCH_TIMEOUT_S each; (ok, failed). A failure is skipped."""
-    ok = failed = 0
-    for c in clones:
-        if _fetch(c.path):
-            c.fetched_at = time.time()
-            ok += 1
-        else:
-            failed += 1
-    return ok, failed
+    """`git fetch` each clone, FETCH_TIMEOUT_S each; (ok, failed). A failure is retried once."""
+    def fetch(c: Clone) -> bool:
+        if not _fetch(c.path):
+            return False
+        c.fetched_at = time.time()
+        return True
+
+    with ThreadPoolExecutor(WORKERS) as pool:
+        done = list(pool.map(fetch, clones))
+    # The pool shares one link inside each time limit: a clone that failed gets it to itself once.
+    ok = sum(d or fetch(c) for d, c in zip(done, clones))
+    return ok, len(clones) - ok
 
 
 def resolve_shas(clone: Clone, shas: list[str]) -> dict[str, ResolvedCommit] | None:
     """sha (as stored, possibly abbreviated) -> its full sha and committer time, for those it
     holds; None when git failed."""
     out = run_git(clone.path, "cat-file", "--batch-check",
-               inp="".join(f"{s}^{{commit}}\n" for s in shas))
+               inp="".join(f"{s}^{{commit}}\n" for s in shas), env=_LOCAL_ONLY)
     if out is None:
         return None
     full = {}
