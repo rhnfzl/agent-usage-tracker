@@ -313,16 +313,10 @@ def native_clients(cfg: Config, wm: Mapping[str, Any] | None = None) -> set[tupl
     # shortcut: the native thread stays T3-owned after cutover; direct CLI resumes need per-launch provenance.
     for path in [*codex.session_files(cfg.home), *codex.archive_files(cfg.home)]:
         meta = (files.get(path) or {}).get("meta") or {}
-        if "originator" in meta:
-            originator, sid = meta["originator"], meta.get("client_sid")
-        else:
-            head = codex.rollout_head(path)
-            payload = head.get("payload") if head and head.get("type") == "session_meta" else None
-            if not isinstance(payload, dict):
-                continue
-            originator = payload.get("originator")
-            sid = payload.get("id") or payload.get("session_id")
-        if originator == "T3 Code" and isinstance(sid, str):
+        if "originator" not in meta:
+            meta = codex.rollout_client(path)
+        sid = meta.get("client_sid")
+        if meta.get("originator") == "T3 Code" and isinstance(sid, str):
             clients.add(("codex", sid))
     return clients
 

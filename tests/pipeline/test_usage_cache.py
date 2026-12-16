@@ -4,16 +4,20 @@ import csv
 import io
 import json
 import os
+import sqlite3
 import time
-from dataclasses import asdict
+from contextlib import closing
+from dataclasses import asdict, replace
 from datetime import date
 
 import pytest
 
 from agent_usage_tracker import scan, summary
-from agent_usage_tracker.collectors import REGISTRY, _util, drain
+from agent_usage_tracker.collectors import REGISTRY, _util, codex, drain
 from agent_usage_tracker.collectors.usage_cache import cache_path, usage_only, usage_reads
 from agent_usage_tracker.event import ActivityEvent, EventSession, UsageEvent
+from codex_pi_helpers import _meta
+from test_codex_archive import _rollout, _zst, needs_zstd
 from test_summary import write_summary_logs
 
 SINCE, UNTIL = date(2026, 6, 15), date(2026, 6, 16)
@@ -27,7 +31,7 @@ def private_config(tmp_path, monkeypatch):
 
 def settle(home, age=3600):
     when = time.time() - age
-    for path in home.rglob("*.jsonl"):
+    for path in home.rglob("*.jsonl*"):
         os.utime(path, (when, when))
 
 
@@ -67,6 +71,34 @@ def test_settled_logs_are_answered_from_the_cache(tmp_path, monkeypatch, max_lin
     assert report_and_export(cfg) == expected
 
 
+@needs_zstd
+@pytest.mark.parametrize("max_lines", [50000, 2])
+def test_settled_archives_are_not_decompressed_again(tmp_path, monkeypatch, max_lines):
+    """Each report started zstd twice for every compressed Codex rollout: once for its rows, once
+    for the client T3's quarantine needs."""
+    monkeypatch.setattr(codex, "ARCHIVE_MAX_LINES", max_lines)
+    cfg = replace(write_summary_logs(tmp_path), agents=("codex", "t3"),
+                  t3_activity_since="2026-07-18T00:00:00Z")
+    _zst(tmp_path, "cli", _rollout("from-cli"))
+    mirror = _rollout("from-t3")
+    _zst(tmp_path, "t3", [_meta("from-t3", source="vscode", originator="T3 Code"), *mirror[1:]])
+    settle(tmp_path)
+    expected = uncached(cfg, monkeypatch)
+    rows = list(csv.DictReader(io.StringIO(expected[2])))
+    assert [r["kind"] for r in rows].count("human") == 2        # the mirror's prompts are dropped
+    assert [r["kind"] for r in rows].count("agent") == 4
+    assert report_and_export(cfg) == expected
+    real = codex._decompressed
+    monkeypatch.setattr(codex, "_decompressed", lambda path: pytest.fail(f"{path} read again"))
+    assert report_and_export(cfg) == expected
+    monkeypatch.setattr(codex, "_decompressed", real)
+    _zst(tmp_path, "cli", _rollout("from-cli", ("one more", "and more", "and again")))
+    settle(tmp_path, age=1800)
+    expected = uncached(cfg, monkeypatch)
+    assert report_and_export(cfg) == expected                   # a replaced archive is read again
+    assert len(expected[2].splitlines()) == len(rows) + 1 + 2
+
+
 def test_a_changed_log_is_parsed_again(tmp_path, monkeypatch):
     cfg = write_summary_logs(tmp_path)
     settle(tmp_path)
@@ -97,6 +129,17 @@ def test_an_unreadable_cache_falls_back_to_parsing(tmp_path, monkeypatch, capsys
     cache_path().write_bytes(b"not a database")
     assert report_and_export(cfg) == expected
     assert "usage cache is unusable" in capsys.readouterr().err
+
+
+def test_a_report_that_stops_early_keeps_its_chunks_and_locks_nobody_out(tmp_path):
+    cfg = write_summary_logs(tmp_path)
+    settle(tmp_path)
+    with usage_reads():
+        claude_rows(tmp_path, cfg)
+        with closing(sqlite3.connect(cache_path(), timeout=0)) as other:     # the first is open
+            assert other.execute("SELECT count(*) FROM chunk").fetchone()[0] > 0
+            other.execute("DELETE FROM chunk")
+            other.commit()
 
 
 def test_cached_rows_keep_every_exported_column(tmp_path, monkeypatch):
