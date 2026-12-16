@@ -32,7 +32,8 @@ def test_required_gate_waits_for_every_validation_job():
     needs = re.search(r"^    needs: \[([^\]]*)\]", HOSTED_CI, re.M)
     assert needs and {job.strip() for job in needs.group(1).split(",")} == jobs
     for job in jobs:
-        assert f"needs.{job}.result" in HOSTED_CI, f"the required gate ignores {job}"
+        result = re.search(rf"^ +(\w+): \${{{{ needs\.{job}\.result }}}}$", HOSTED_CI, re.M)
+        assert result and f'test "${result[1]}" = success' in HOSTED_CI, f"the required gate ignores {job}"
 
 
 @pytest.mark.parametrize("module_entrypoint", [False, True], ids=["console", "python-module"])

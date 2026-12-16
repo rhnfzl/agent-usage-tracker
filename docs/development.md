@@ -57,7 +57,7 @@ The summary line prints the load before the run, so a slow result on a busy mach
 Successful unit-test scratch directories are removed as the tests finish.
 The MCP and code-mode tests share one test environment.
 It lets every check finish and reports the results before rejecting an over-budget run.
-GitHub still runs the required platform matrix for the pull request. That run has its own runner queue and timing.
+GitHub still runs the required platform matrix for the pull request. That run has its own runner queue and timing. When GitHub has no free runner for a job, it cancels that job after 15 minutes and the run goes red. `rerun-lost-runners.yml` then starts the lost jobs again, up to three times, unless another job really failed.
 
 `package` builds a wheel from the source distribution of the named commit.
 It checks both distributions, installs the wheel in isolation, and saves the artifacts under `dist/local-<short-commit>/`.

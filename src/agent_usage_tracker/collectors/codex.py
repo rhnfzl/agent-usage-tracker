@@ -39,7 +39,8 @@ from .activity_common import (Link, TurnAgg, add_call, best_effort, blank_tool_t
 from .commits import commit_call, commit_dir, commit_shas
 from ._util import (MALFORMED_RECORD, count_field, dict_or_empty, file_batches, listed,
                     project_name, raise_if_unreadable, safe_int, str_or_none, warn_skipped)
-from .usage_cache import CachedChunk, current_cache, settled, usage_rows
+from .usage_cache import (CachedChunk, UsageCache, current_cache, in_shard, settled, usage_only,
+                          usage_rows)
 
 NAME = "codex"
 # The watermark's format. Older state is upgraded once by _upgrade_state; delete a step from there
@@ -163,7 +164,7 @@ def _archive_batches(paths: list[str], files: dict[str, Any], chunk_rows: ChunkR
     not take part in the live-file snapshot (_util.file_snapshot): they cannot grow. Inside
     usage_reads() a chunk comes from the cache, as in _util.file_batches."""
     cache = current_cache()
-    for path in paths:
+    for path in in_shard(paths):
         try:
             st = os.stat(path)
         except FileNotFoundError:
@@ -197,6 +198,10 @@ def _archive_batches(paths: list[str], files: dict[str, Any], chunk_rows: ChunkR
             if cache and rows is not None:
                 cache.put(NAME, path, start, fingerprint,
                           CachedChunk(new_off, cur, skipped - before, rows))
+                meta = cur.get("meta") or {}
+                if start == 0 and "originator" in meta:     # rollout_client need not open it again
+                    cache.put(_CLIENT, path, 0, _client_fingerprint(cache, path, st), CachedChunk(
+                        0, {key: meta.get(key) for key in ("originator", "client_sid")}, Counter(), []))
 
         def advance_watermark(p: str = path, c: dict[str, Any] = cur) -> None:
             files[p] = c
@@ -601,7 +606,7 @@ def _prompt_rows(o: dict[str, Any], prompt: tuple[str, int], cur: FileState, pat
     turns, and get none."""
     after_intr = bool(act.carried.pop("intr", False))
     text, images = prompt
-    if not imported:
+    if not imported and not usage_only():
         Link(act.keys, act.carried.setdefault("link", {})).note_text(text)
     sess = _session(cur, path)
     if sess.run_origin in ("subagent", "automated") or is_scheduled_automation(text):
@@ -634,6 +639,7 @@ def _chunk_rows(path: str, recs: list[ParsedRecord], cur: FileState, keys: RepoK
     if any(t == "event_msg" and p.get("type") == "user_message" for _o, t, p, _c in recs):
         cur["has_um"] = True
     act = _Activity(cur, path, keys)
+    record_activity = not usage_only()
     events: list[Row] = []
     for o, t, p, copied in recs:
         try:
@@ -654,7 +660,7 @@ def _chunk_rows(path: str, recs: list[ParsedRecord], cur: FileState, keys: RepoK
             if prompt is not None:
                 events.extend(_prompt_rows(o, prompt, cur, path, act, imported))
                 continue
-            if imported:
+            if imported or not record_activity:
                 continue
             best_effort(act.errors, act.record, o)
         except MALFORMED_RECORD:    # one bad line must not wedge every later scan at this offset
@@ -674,6 +680,10 @@ def rollout_head(path: str) -> dict[str, Any] | None:
     return o if isinstance(o, dict) else None
 
 
+def _client_fingerprint(cache: UsageCache, path: str, st: os.stat_result) -> str:
+    return cache.fingerprint(_CLIENT, "", path, st, 0, None, None, NAME)
+
+
 def rollout_client(path: str) -> dict[str, Any]:
     """Who wrote a rollout, from its first record: `originator` and `client_sid`, {} when that is
     no session_meta. Inside usage_reads() an unchanged rollout answers from the cache."""
@@ -683,7 +693,7 @@ def rollout_client(path: str) -> dict[str, Any]:
             st = os.stat(path)
         except OSError:
             return {}
-        fingerprint, keep = cache.fingerprint(_CLIENT, "", path, st, 0, None, None), settled(st)
+        fingerprint, keep = _client_fingerprint(cache, path, st), settled(st)
         if hit := cache.get(_CLIENT, path, 0, fingerprint):
             return hit.entry
     head = rollout_head(path)

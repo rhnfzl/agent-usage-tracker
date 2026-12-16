@@ -7,6 +7,7 @@ from collections import Counter
 from dataclasses import replace
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
+from functools import partial
 from pathlib import Path
 from typing import Callable, Literal, Sequence, TypedDict
 
@@ -16,7 +17,7 @@ from .collectors.usage_cache import usage_reads
 from .config import AutError, Config, ledger_zone
 from .event import UsageEvent, parse_ts
 from .pricing import default_price_path, read_price_snapshot
-from .scan import _one_shot_batches
+from .scan import _one_shot_batches, read_ahead
 from .usage_price import Comparison, PricedUsage, PriceTally, PriceTotals, compare_prices, price_usage
 
 Group = Literal["agent", "model", "project"]
@@ -156,7 +157,7 @@ def _source_usage(cfg: Config, name: str, window_start: datetime, window_end: da
     seen: set[str] = set()
     failed: set[str] = set()
     first = latest = None
-    with diagnostics.capture() as observed, usage_reads():
+    with diagnostics.capture() as observed, usage_reads(partial(read_ahead, name, cfg)):
         try:
             for rows, advance in _one_shot_batches(name, cfg, {}, failed, {"usage"}):
                 for row in rows:

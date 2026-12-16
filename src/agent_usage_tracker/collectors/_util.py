@@ -15,7 +15,7 @@ from typing import Any, Callable, Iterable, Iterator, Sequence
 
 from ..event import INT64_MAX, Batch, CollectorUnavailable, Row
 from ..diagnostics import note_skips
-from .usage_cache import CachedChunk, current_cache, settled, usage_rows
+from .usage_cache import CachedChunk, current_cache, in_shard, settled, usage_rows
 
 # Cap lines read per file per scan so a huge first-scan/backfill file can't spike memory.
 # The offset is committed at the cap, so the next scan simply continues from there.
@@ -321,8 +321,8 @@ def file_batches(name: str, paths: Iterable[str], files: dict[str, Any],
         pending[(path, off)] = (fingerprint, settled(st))
         return cache.get(name, path, off, fingerprint)
 
-    for path, cur, off, lines, new_off in changed_files(paths, files, fresh, skipped, revisit,
-                                                        cached if cache else None):
+    for path, cur, off, lines, new_off in changed_files(in_shard(paths), files, fresh, skipped,
+                                                        revisit, cached if cache else None):
         if isinstance(lines, CachedChunk):
             pending.pop((path, off), None)
             cur = lines.entry
