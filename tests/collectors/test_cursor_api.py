@@ -12,6 +12,7 @@ from pathlib import Path
 import pytest
 
 from agent_usage_tracker.event import CollectorUnavailable
+from agent_usage_tracker.net import LoopbackHTTPServer
 from test_collectors import _cfg
 
 
@@ -133,7 +134,7 @@ def test_cursor_cookie_not_sent_through_a_redirect(monkeypatch) -> None:
         def log_message(self, *args) -> None:
             pass
 
-    srv = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    srv = LoopbackHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     monkeypatch.setattr(cursor_api, "_BASE", f"http://127.0.0.1:{srv.server_port}")
     try:

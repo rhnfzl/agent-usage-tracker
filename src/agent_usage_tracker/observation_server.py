@@ -8,6 +8,7 @@ import sqlite3
 from pathlib import Path
 from typing import Any
 
+from .net import LoopbackHTTPServer
 from .observations import MAX_FILE_BYTES, ingest
 from .observation_report import build_report
 
@@ -107,4 +108,4 @@ def make_server(db: Path, token: str, *, host: str = '127.0.0.1', port: int = 87
             else:
                 self.reply(200, result)
 
-    return HTTPServer((host, port), Handler)
+    return LoopbackHTTPServer((host, port), Handler)

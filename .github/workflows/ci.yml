@@ -42,6 +42,11 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
+      # The tests write thousands of small files and SQLite commits. Windows' default temp folder is
+      # on the slow C: drive; the runner's own temp folder is on the work drive, outside the checkout.
+      - if: runner.os == 'Windows'
+        shell: bash
+        run: printf 'TEMP=%s\nTMP=%s\n' "$RUNNER_TEMP" "$RUNNER_TEMP" >> "$GITHUB_ENV"
       - run: pip install -e ".[test]"
       # Use a fixed worker count to leave capacity for tests that launch child processes.
       - run: pytest -q -n 3 --dist worksteal --max-worker-restart=0 --durations=15
