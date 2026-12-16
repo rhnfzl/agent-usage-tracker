@@ -88,17 +88,23 @@ def _record(result: str, ok: bool = False) -> None:
     atomic_write_text(_status_path(), json.dumps(st))
 
 
+def _age(iso: str) -> tuple[int, str]:
+    hours = int((datetime.now(timezone.utc) - datetime.fromisoformat(iso)).total_seconds() // 3600)
+    return hours, f"{hours} h ago" if hours < 48 else f"{hours // 24} d ago"
+
+
 def describe() -> str:
-    """One line for `aut status`: the age of the last good backup."""
+    """One line for `aut status`: the age of the last good backup and of the last recorded run.
+    A run that dies before it can record anything leaves an old last_run, so its age is the sign."""
     st = load_json_dict(_status_path())
     if not st:
         return "never ran"
+    hours, age = _age(st["last_run"])
+    run = f"last run {age}: {st.get('last_result')}"
+    if hours >= 48:              # the job is daily
+        run += "; no run recorded since, check the backup job"
     ok = st.get("last_ok")
-    if not ok:
-        return f"never succeeded (last run: {st.get('last_result')})"
-    hours = int((datetime.now(timezone.utc) - datetime.fromisoformat(ok)).total_seconds() // 3600)
-    age = f"{hours} h" if hours < 48 else f"{hours // 24} d"
-    return f"last good {age} ago (last run: {st.get('last_result')})"
+    return f"last good {_age(ok)[1]} ({run})" if ok else f"never succeeded ({run})"
 
 
 def _battery() -> tuple[bool, int] | None:

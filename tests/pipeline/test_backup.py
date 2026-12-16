@@ -211,7 +211,19 @@ def test_status_shows_the_age_of_the_last_good_backup(world, capsys):
     st = _status(tmp)
     st["last_ok"] = (datetime.now(timezone.utc) - timedelta(days=3, hours=2)).isoformat()
     (tmp / "state" / "backup.json").write_text(json.dumps(st))
-    assert backup.describe().startswith("last good 3 d ago")
+    assert backup.describe() == "last good 3 d ago (last run 0 h ago: ok)"
+
+
+@pytest.mark.parametrize("ever_ok", [True, False])
+def test_status_warns_when_the_job_stopped_recording_runs(world, ever_ok):
+    _cfg, _fake, tmp = world
+    old = (datetime.now(timezone.utc) - timedelta(days=16, hours=2)).isoformat()
+    st = {"last_run": old, "last_result": "ok" if ever_ok else "failed (exit 1)"}
+    (tmp / "state").mkdir(exist_ok=True)
+    (tmp / "state" / "backup.json").write_text(json.dumps({**st, **({"last_ok": old} if ever_ok else {})}))
+    said = backup.describe()
+    assert said.startswith("last good 16 d ago" if ever_ok else "never succeeded")
+    assert f"(last run 16 d ago: {st['last_result']}; no run recorded since, check the backup job)" in said
 
 
 def test_config_and_cli(world, monkeypatch, capsys):
