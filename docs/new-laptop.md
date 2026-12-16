@@ -91,7 +91,8 @@ needs to run a retention on this repository.
 Set `retention = false` in `[backup]` to keep every snapshot and disable both forget and prune.
 Use this for a new installation until retention deletion is explicitly approved.
 
-`aut status` shows the age of the last good backup.
+`aut status` shows the age of the last good backup and of the last recorded run. It tells you to
+check the backup job when no run was recorded for 2 days.
 
 The backup password must have a recovery copy outside the Mac. Keep it separate from the SFTP
 account and repository, readable only by the recovery owner. Test a restore before relying on
