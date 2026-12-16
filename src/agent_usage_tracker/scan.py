@@ -6,11 +6,16 @@ command line and calls the pair.
 
 from __future__ import annotations
 
+import contextlib
 import csv
 import json
+import os
 import sys
+from concurrent.futures import ProcessPoolExecutor
 from datetime import datetime, timezone
 from dataclasses import replace
+from functools import partial
+from multiprocessing import get_context
 from typing import Any, Callable, Iterator, Sequence, TextIO, TypedDict
 
 from . import diagnostics
@@ -326,6 +331,29 @@ def _one_shot_batches(name: str, cfg: Config, wm: dict[str, Any], failed: set[st
                 failed.add(name)
 
 
+def _read_shard(name: str, cfg: Config, index: int, count: int) -> None:
+    cfg = replace(cfg, t3_activity_since=None)      # T3 links are added after the cache, not in it
+    with open(os.devnull, "w", encoding="utf-8") as quiet, contextlib.redirect_stderr(quiet), \
+            usage_reads(shard=(index, count)):      # the report itself repeats any warning
+        for _rows, advance_watermark in _one_shot_batches(name, cfg, {}, set(), set()):
+            advance_watermark()
+
+
+def read_ahead(name: str, cfg: Config) -> None:
+    """Parse a tailing collector's uncached logs in several processes, for the report that called
+    to find in the usage cache. Best effort: the report parses whatever is still missing."""
+    count = min(os.cpu_count() or 1, 8)
+    if count < 2:
+        return
+    try:
+        with ProcessPoolExecutor(count, mp_context=get_context("spawn")) as pool:
+            for done in [pool.submit(_read_shard, name, cfg, i, count) for i in range(count)]:
+                done.result()
+    except Exception as exc:
+        print(f"aut: warning: {name}: reading logs in parallel failed ({type(exc).__name__}); "
+              "continuing with one process", file=sys.stderr)
+
+
 def run_export(cfg: Config, agents: Sequence[str], out: TextIO) -> tuple[int, int, set[str]]:
     """Write all normalized events (from scratch, ignoring the watermark) as CSV to `out`.
     Column order matches push.COLUMNS / the sink table, so it loads via COPY. Useful for
@@ -343,7 +371,7 @@ def run_export(cfg: Config, agents: Sequence[str], out: TextIO) -> tuple[int, in
         # has no ON CONFLICT to fall back on, so a session stored under two project paths would
         # land twice in the target table. See the note in run_scan.
         seen: set[str] = set()
-        with usage_reads():
+        with usage_reads(partial(read_ahead, name, cfg)):
             for events, advance_watermark in _one_shot_batches(name, cfg, {}, failed, {"usage"}):
                 for e in events:
                     if not isinstance(e, UsageEvent):   # the CSV is agents.usage_event only

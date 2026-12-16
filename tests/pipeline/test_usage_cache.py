@@ -4,16 +4,18 @@ import csv
 import io
 import json
 import os
+import shutil
 import sqlite3
 import time
 from contextlib import closing
 from dataclasses import asdict, replace
 from datetime import date
+from pathlib import Path
 
 import pytest
 
 from agent_usage_tracker import scan, summary
-from agent_usage_tracker.collectors import REGISTRY, _util, codex, drain
+from agent_usage_tracker.collectors import REGISTRY, _util, codex, drain, usage_cache
 from agent_usage_tracker.collectors.usage_cache import cache_path, usage_only, usage_reads
 from agent_usage_tracker.event import ActivityEvent, EventSession, UsageEvent
 from codex_pi_helpers import _meta
@@ -199,3 +201,97 @@ def test_usage_only_reads_skip_activity_but_keep_usage_rows(tmp_path):
     assert usage(reduced) == usage(full)
     assert any(isinstance(r, ActivityEvent) and r.kind == "turn" for r in full)
     assert not any(isinstance(r, ActivityEvent) and r.kind == "turn" for r in reduced)
+
+
+def test_only_code_a_collector_uses_changes_its_cache_key(tmp_path, monkeypatch):
+    """Every aut update used to empty the cache, also one that only changed the backup command."""
+    root = tmp_path / "agent_usage_tracker"
+    shutil.copytree(Path(scan.__file__).parent, root, ignore=shutil.ignore_patterns("__pycache__"))
+    monkeypatch.setattr(usage_cache, "__file__", str(root / "collectors" / "usage_cache.py"))
+
+    def changed(module):
+        before = {c: usage_cache._code_version.__wrapped__(c) for c in ("claude_code", "codex")}
+        with (root / module).open("a", encoding="utf-8") as fh:
+            fh.write("\nCHANGED = True\n")
+        return {c for c, old in before.items() if usage_cache._code_version.__wrapped__(c) != old}
+
+    assert changed("backup.py") == changed("summary.py") == changed("collectors/pi.py") == set()
+    assert changed("collectors/codex.py") == {"codex"}
+    assert changed("collectors/claude_code_activity.py") == {"claude_code"}
+    for shared in ("event.py", "state.py", "repo_keys.py", "collectors/_util.py",
+                   "collectors/usage_cache.py"):
+        assert changed(shared) == {"claude_code", "codex"}, shared
+
+
+def more_claude_logs(home, count):
+    source = home / ".claude/projects/orchard/main.jsonl"
+    for i in range(count):
+        text = source.read_text(encoding="utf-8").replace('"uuid": "', f'"uuid": "{i}-')
+        source.with_name(f"more-{i}.jsonl").write_text(text, encoding="utf-8")
+
+
+def test_many_missing_chunks_are_read_by_several_processes(tmp_path, monkeypatch):
+    cfg = replace(write_summary_logs(tmp_path), agents=("claude_code",))
+    more_claude_logs(tmp_path, 12)
+    settle(tmp_path)
+    expected = uncached(cfg, monkeypatch)
+    monkeypatch.setattr(usage_cache, "READ_AHEAD_AFTER", 1)
+    monkeypatch.setattr(os, "cpu_count", lambda: 2)
+    real, read_here = _util.read_new_lines, []
+
+    def count_reads(path, *args, **kwargs):
+        read_here.append(path)
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(_util, "read_new_lines", count_reads)
+    assert report_and_export(cfg) == expected
+    assert len(read_here) == 1          # the other processes read the rest
+
+
+def test_a_failed_read_ahead_leaves_the_report_complete(tmp_path, monkeypatch, capsys):
+    cfg = replace(write_summary_logs(tmp_path), agents=("claude_code",))
+    more_claude_logs(tmp_path, 3)
+    settle(tmp_path)
+    expected = uncached(cfg, monkeypatch)
+    monkeypatch.setattr(usage_cache, "READ_AHEAD_AFTER", 1)
+    monkeypatch.setattr(os, "cpu_count", lambda: 2)
+
+    def no_processes(*args, **kwargs):
+        raise OSError("no processes left")
+
+    monkeypatch.setattr(scan, "ProcessPoolExecutor", no_processes)
+    assert report_and_export(cfg) == expected
+    assert "reading logs in parallel failed (OSError)" in capsys.readouterr().err
+
+
+@needs_zstd
+def test_shards_cover_every_log_once(tmp_path):
+    cfg = replace(write_summary_logs(tmp_path), agents=("codex",))
+    for i in range(6):
+        _zst(tmp_path, f"a{i}", _rollout(f"session-{i}"))
+
+    def ids(shard=None):
+        with usage_reads(shard=shard):
+            return sorted(row.event_id for batches in drain(REGISTRY["codex"].collect, cfg, {}, "codex")
+                          for rows, advance in batches for row in (advance(), *rows)[1:])
+
+    assert ids() and sorted(ids((0, 3)) + ids((1, 3)) + ids((2, 3))) == ids()
+
+
+@needs_zstd
+@pytest.mark.parametrize("meta_first", [True, False])
+def test_parsing_an_archive_also_answers_who_wrote_it(tmp_path, monkeypatch, meta_first):
+    """A first report opened every archive twice: T3's quarantine asked for its client again."""
+    cfg = replace(write_summary_logs(tmp_path), agents=("codex",))
+    meta, records = _meta("mirror", source="vscode", originator="T3 Code"), _rollout("mirror")[1:]
+    path = str(_zst(tmp_path, "mirror", [meta, *records] if meta_first
+                    else [records[0], meta, *records[1:]]))
+    settle(tmp_path)
+    expected = codex.rollout_client(path)
+    assert expected.get("originator") == ("T3 Code" if meta_first else None)
+    with usage_reads(shard=(0, 1)):
+        for batches in drain(REGISTRY["codex"].collect, cfg, {}, "codex"):
+            for _rows, advance in batches:
+                advance()
+        monkeypatch.setattr(codex, "_decompressed", lambda path: pytest.fail(f"{path} read again"))
+        assert codex.rollout_client(path) == expected
