@@ -459,7 +459,8 @@ commit's `(state, survival)` differs from its latest stored row.
 
 - `sha` is the commit row's form (often abbreviated); `repo_key` is the row's, else the key of the
   clone that holds the SHA, else `''`. A clone counts as holding a SHA only when its committer
-  time is within a day of the row, so a short SHA never matches another repo's commit.
+  time is within a day of the row, so a short SHA never matches another repo's commit. A partial
+  clone holds only what is already local: looking a SHA up never downloads it.
 - The merge time is when the commit (or its twin) landed: the committer time of the first-parent
   commit of the default branch that brought it in. Survival is blamed at the newest first-parent
   commit before merge + 14 days, only once the default ref was updated after that time (its tip
@@ -483,8 +484,8 @@ commit's `(state, survival)` differs from its latest stored row.
   `GitReadFailed`, prints the counts on stderr and still exits 0.
 - `--fetch` (or `outcome_fetch = true`) runs `git fetch --upload-pack=git-upload-pack --quiet
   --no-tags --no-auto-maintenance --no-write-fetch-head --no-recurse-submodules origin` only in
-  a clone whose origin's repo_key a commit row carries (30 s
-  each, then SIGTERM so git removes its locks; failures are skipped and counted) and turns on the
+  a clone whose origin's repo_key a commit row carries (eight at a time, 30 s
+  each, then SIGTERM so git removes its locks; a failure is retried once on its own, then skipped and counted) and turns on the
   gh lookup. A gh answer already cached still counts without it, needing no network. Without it,
   any other commit whose GitHub PR was squash-merged ends `abandoned`, so set
   `outcome_fetch = true` on the machine that runs the nightly job. A dry run reads the sink and the clones as they are and changes nothing: no

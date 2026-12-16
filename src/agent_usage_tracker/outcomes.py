@@ -40,8 +40,9 @@ from typing import Any, Literal, NamedTuple, NotRequired, TypedDict
 
 from .collectors import claude_code
 from .config import AutError, Config
-from .outcome_git import (DAY, DECIDE_S, Clone, CloneRead, GitFailed, ResolvedCommit, fetch_clones,
-                          find_clones, gh_merged, read_clone, resolve_shas, run_git, survival)
+from .outcome_git import (DAY, DECIDE_S, WORKERS, Clone, CloneRead, GitFailed, ResolvedCommit,
+                          fetch_clones, find_clones, gh_merged, read_clone, resolve_shas, run_git,
+                          survival)
 from .push import job_heartbeat
 from .repo_keys import RepoKeys, refuse_new_salt
 from .sink import connect, write_many
@@ -50,7 +51,6 @@ from .state import state_path, atomic_write_text, load_json_dict
 CACHE_NAME = "outcomes_cache.json"
 _CACHE_V = 2                 # 2: a failed git read no longer counts as a survival score
 _SHA = re.compile(r"^[0-9a-f]{7,40}$")
-_WORKERS = 8
 MANUAL = {"shipped": "shipped", "ruled-out": "ruled_out", "open": "open"}
 
 OutcomeState = Literal["merged", "reverted", "reworked", "open", "abandoned", "superseded",
@@ -148,7 +148,8 @@ def _resolve(anchors: list[_Anchor], clones: list[Clone], stats: Counter[str]) -
     then the freshest default ref, which sees the most reverts), and mark the ones a failed git read
     could change."""
     shas = sorted({a.sha for a in anchors})
-    held = {i: resolve_shas(c, shas) for i, c in enumerate(clones)} if shas else {}
+    with ThreadPoolExecutor(WORKERS) as pool:
+        held = dict(enumerate(pool.map(lambda c: resolve_shas(c, shas), clones))) if shas else {}
     failed = [i for i, h in held.items() if h is None]
     readable = {i: h for i, h in held.items() if h is not None}
     found: list[tuple[_Anchor, list[_Candidate]]] = []
@@ -163,8 +164,10 @@ def _resolve(anchors: list[_Anchor], clones: list[Clone], stats: Counter[str]) -
                 per_clone[i].append((full, readable[i][a.sha].committed))
         else:
             stats["not_found"] += 1
-    reads = {i: read_clone(clones[i], int(min(t for _, t in got)) - 2 * DAY, [f for f, _ in got])
-             for i, got in per_clone.items()}
+    with ThreadPoolExecutor(WORKERS) as pool:
+        reads = dict(zip(per_clone, pool.map(
+            lambda i: read_clone(clones[i], int(min(t for _, t in per_clone[i])) - 2 * DAY,
+                                 [f for f, _ in per_clone[i]]), per_clone)))
     for a, cands in found:
         best = min(cands, key=lambda c: (_distance_from_merged(reads[c.clone], c.full),
                                          clones[c.clone].key is None, -reads[c.clone].tip_t))
@@ -296,7 +299,7 @@ def evaluate(rows: list[dict[str, Any]], clones: list[Clone], now_ts: float, cac
         elif job:
             survival_outs.append(o)
             survival_jobs.append(job)
-    with ThreadPoolExecutor(_WORKERS) as pool:     # outcomes and tallies change on this thread only
+    with ThreadPoolExecutor(WORKERS) as pool:     # outcomes and tallies change on this thread only
         for o, result in zip(gh_outs, pool.map(lambda j: _ask_gh(j, now_ts, cache), gh_jobs)):
             _apply(o, result, stats)
         for o, result in zip(survival_outs, pool.map(lambda j: _measure(j, cache), survival_jobs)):
