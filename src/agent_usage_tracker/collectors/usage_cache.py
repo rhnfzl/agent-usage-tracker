@@ -9,8 +9,9 @@ cached read serves usage consumers only; scans and backfills never use it.
 
 The cache sits beside the watermark (AUT_USAGE_CACHE overrides the path, "off" disables it). It
 holds what export already writes, and each log's saved read state as state.json does: its full
-working directory, client name, session and call ids and salted keys, never prompt text. Any cache
-failure falls back to parsing, with one warning.
+working directory, client name, session and call ids and repo keys (under summary's fixed public salt
+when a summary cached them), never prompt text. Any cache failure falls back to parsing, with one
+warning.
 """
 
 from __future__ import annotations
