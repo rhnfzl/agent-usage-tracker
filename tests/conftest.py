@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import socket
 import sys
 import threading
 
@@ -20,6 +21,15 @@ def pytest_configure():
 def private_state(tmp_path, monkeypatch):
     """Delivery recovery tests must never read or replay this user's actual outbox."""
     monkeypatch.setenv("AUT_STATE", str(tmp_path / "state.json"))
+
+
+@pytest.fixture(autouse=True)
+def no_reverse_dns(monkeypatch):
+    """http.server.HTTPServer looks up its own name when it binds: 35s on hosted macOS runners."""
+    def lookup(name=""):
+        pytest.fail(f"Looked up the name of {name!r}: use net.LoopbackHTTPServer")
+
+    monkeypatch.setattr(socket, "getfqdn", lookup)
 
 
 @pytest.fixture(autouse=True)

@@ -16,7 +16,7 @@ LOCAL_HOSTS = ("localhost", "127.0.0.1", "::1")
 
 
 class LoopbackHTTPServer(HTTPServer):
-    """Start a server on a numeric loopback address without waiting for DNS."""
+    """Start a server without waiting for DNS: HTTPServer looks up the name of its own address."""
 
     def server_bind(self) -> None:
         TCPServer.server_bind(self)

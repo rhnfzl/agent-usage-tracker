@@ -33,6 +33,7 @@ from agent_usage_tracker.improve import cli as improve_cli
 from agent_usage_tracker.improve import groups, inbox, investigation, judge, proposals, rubric
 from agent_usage_tracker.improve import schedule, studies
 from agent_usage_tracker.improve.store import Store
+from agent_usage_tracker.state import atomic_write_text
 
 
 @pytest.fixture(autouse=True, scope="module")
@@ -746,7 +747,8 @@ def _cycle_policy(store, **changes):
 
 
 def _write_pending(store, value):
-    (store.root / "pending_cycle.json").write_text(json.dumps(value))
+    # A new file per write, like the cycle's own: the clock alone can give two writes one mtime.
+    atomic_write_text(store.root / "pending_cycle.json", json.dumps(value))
 
 
 def _pending_identity(store):
