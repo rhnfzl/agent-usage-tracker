@@ -279,14 +279,16 @@ def test_shards_cover_every_log_once(tmp_path):
 
 
 @needs_zstd
-def test_parsing_an_archive_also_answers_who_wrote_it(tmp_path, monkeypatch):
+@pytest.mark.parametrize("meta_first", [True, False])
+def test_parsing_an_archive_also_answers_who_wrote_it(tmp_path, monkeypatch, meta_first):
     """A first report opened every archive twice: T3's quarantine asked for its client again."""
     cfg = replace(write_summary_logs(tmp_path), agents=("codex",))
-    path = str(_zst(tmp_path, "mirror", [_meta("mirror", source="vscode", originator="T3 Code"),
-                                        *_rollout("mirror")[1:]]))
+    meta, records = _meta("mirror", source="vscode", originator="T3 Code"), _rollout("mirror")[1:]
+    path = str(_zst(tmp_path, "mirror", [meta, *records] if meta_first
+                    else [records[0], meta, *records[1:]]))
     settle(tmp_path)
     expected = codex.rollout_client(path)
-    assert expected["originator"] == "T3 Code"
+    assert expected.get("originator") == ("T3 Code" if meta_first else None)
     with usage_reads(shard=(0, 1)):
         for batches in drain(REGISTRY["codex"].collect, cfg, {}, "codex"):
             for _rows, advance in batches:

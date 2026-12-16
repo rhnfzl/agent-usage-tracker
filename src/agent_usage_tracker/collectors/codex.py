@@ -198,10 +198,10 @@ def _archive_batches(paths: list[str], files: dict[str, Any], chunk_rows: ChunkR
             if cache and rows is not None:
                 cache.put(NAME, path, start, fingerprint,
                           CachedChunk(new_off, cur, skipped - before, rows))
-                meta = cur.get("meta") or {}
-                if start == 0 and "originator" in meta:     # rollout_client need not open it again
-                    cache.put(_CLIENT, path, 0, _client_fingerprint(cache, path, st), CachedChunk(
-                        0, {key: meta.get(key) for key in ("originator", "client_sid")}, Counter(), []))
+                head = parse_record(lines[0]) if start == 0 and lines else None
+                if head:        # so rollout_client need not open the archive again
+                    cache.put(_CLIENT, path, 0, _client_fingerprint(cache, path, st),
+                              CachedChunk(0, _client_of(head), Counter(), []))
 
         def advance_watermark(p: str = path, c: dict[str, Any] = cur) -> None:
             files[p] = c
@@ -684,6 +684,13 @@ def _client_fingerprint(cache: UsageCache, path: str, st: os.stat_result) -> str
     return cache.fingerprint(_CLIENT, "", path, st, 0, None, None, NAME)
 
 
+def _client_of(head: dict[str, Any]) -> dict[str, Any]:
+    payload = head.get("payload") if head.get("type") == "session_meta" else None
+    return {"originator": payload.get("originator"),
+            "client_sid": payload.get("id") or payload.get("session_id")} \
+        if isinstance(payload, dict) else {}
+
+
 def rollout_client(path: str) -> dict[str, Any]:
     """Who wrote a rollout, from its first record: `originator` and `client_sid`, {} when that is
     no session_meta. Inside usage_reads() an unchanged rollout answers from the cache."""
@@ -697,10 +704,7 @@ def rollout_client(path: str) -> dict[str, Any]:
         if hit := cache.get(_CLIENT, path, 0, fingerprint):
             return hit.entry
     head = rollout_head(path)
-    payload = head.get("payload") if head and head.get("type") == "session_meta" else None
-    client = {"originator": payload.get("originator"),
-              "client_sid": payload.get("id") or payload.get("session_id")} \
-        if isinstance(payload, dict) else {}
+    client = _client_of(head) if head else {}
     if cache and keep and head:     # an unreadable rollout is tried again by the next report
         cache.put(_CLIENT, path, 0, fingerprint, CachedChunk(0, client, Counter(), []))
     return client
