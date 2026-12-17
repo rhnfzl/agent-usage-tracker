@@ -4,9 +4,15 @@
 [![PyPI](https://img.shields.io/pypi/v/agent-usage-tracker)](https://pypi.org/project/agent-usage-tracker/)
 [![MIT license](https://img.shields.io/badge/license-MIT-green)](https://github.com/rhnfzl/agent-usage-tracker/blob/main/LICENSE)
 
-**See where your coding agents spend tokens, how the work ends, and what keeps going wrong.**
+Claude Code, Codex, Cursor, and Pi each keep their own session logs. That makes it hard to see your usage in one place, or to notice when agents keep making the same mistake.
 
-AUT reads the logs Claude Code, Codex, Cursor, and Pi already save. Start with a local usage report or CSV. Add your own database for session history across machines. The optional improvement workflow links recurring problems to the evidence and drafts changes you can review.
+**AUT reads those logs, shows your usage, and helps you test fixes for problems that keep coming back.**
+
+- **Usage report:** tokens by agent, model, or project, with cached tokens shown separately. No database or account needed.
+- **Session search:** save a private copy of recent sessions, then [search it](https://github.com/rhnfzl/agent-usage-tracker/blob/main/docs/evidence.md) from the command line.
+- **Repeated problems (optional):** group similar failures and [draft a small fix](https://github.com/rhnfzl/agent-usage-tracker/blob/main/docs/improvement.md) for you to test. Checking sessions needs a Mac with Apple silicon.
+- **Shared history (optional):** keep session and commit records from several machines in [your own database](https://github.com/rhnfzl/agent-usage-tracker/blob/main/src/agent_usage_tracker/sink_stack/README.md), with Grafana dashboards.
+- **Backups (optional):** keep [encrypted copies](https://github.com/rhnfzl/agent-usage-tracker/blob/main/docs/new-laptop.md) of your agent logs and AUT settings.
 
 ## Quick start
 
@@ -16,7 +22,16 @@ With [uv](https://docs.astral.sh/uv/getting-started/installation/) installed, tr
 uvx agent-usage-tracker demo
 ```
 
-The demo finds two agent records totaling **1,140 tokens**. It shows input, output and cache separately, and reports missing model prices as unknown. Try the same report with your own logs, or export them as a CSV:
+It prints a report like this (shortened):
+
+```text
+Usage by agent
+Total (2 events)  input_tokens: 110, output_tokens: 60, cache_read_tokens: 930, cache_write_tokens: 40, reasoning_tokens: 15, total_tokens: 1140
+claude_code (1 events)  input_tokens: 10, output_tokens: 20, cache_read_tokens: 30, cache_write_tokens: 40, reasoning_tokens: unknown, total_tokens: 100
+codex (1 events)  input_tokens: 100, output_tokens: 40, cache_read_tokens: 900, cache_write_tokens: 0, reasoning_tokens: 15, total_tokens: 1040
+```
+
+Missing values and model prices show as unknown. Try the same report with your own logs, or export them as a CSV:
 
 ```sh
 uvx agent-usage-tracker summary --period week --group-by agent
@@ -39,15 +54,6 @@ aut overview
 The first pilot detects pytest import failures during collection and finds the committed CI command.
 Setup records matches locally by default. Add `--mode show` to the apply command to offer advice during the session.
 In Codex, review the AUT hook with `/hooks` before it can run. See the [session advice guide](docs/session-advice.md).
-
-## What you can track
-
-| Question | Where to start |
-|---|---|
-| Which agents and models am I using? How much is cached? | Local summary and CSV export. |
-| Which sessions belong to the same work? What happened to their commits? | Your own TimescaleDB and Grafana stack, with Git outcome tracking. |
-| How much of my work is building, debugging, planning, or review? | Optional local models estimate work categories and leave uncertain cases unknown. |
-| What if I lose this laptop? | Optional encrypted backups of agent logs and AUT settings with restic. |
 
 ## Improve how your agents work
 
