@@ -13,7 +13,7 @@ import stat
 import subprocess  # nosec B404 # fixed git argv through git_argv, no shell
 import sys
 import tempfile
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -160,9 +160,12 @@ def _settled(latest: dict[str, dict[str, Any]], proposal_id: str,
 
 def _record(store: Store, proposal_id: str, proposal: dict[str, Any], action: str,
             **fields: Any) -> str:
+    decided_at = datetime.now(timezone.utc)
+    if last := decisions(store).get(proposal_id):     # two decisions in one clock tick keep their order
+        decided_at = max(decided_at, datetime.fromisoformat(last["decided_at"]) + timedelta(microseconds=1))
     value = {"version": 1, "proposal_id": proposal_id, "group_key": proposal.get("group_key"),
              "action": action, "reason": None, "note": None, "candidate_commit": None,
-             "decided_at": datetime.now(timezone.utc).isoformat(), **fields}
+             "decided_at": decided_at.isoformat(), **fields}
     key = store.put("decisions", value)
     store.append("decision", decision_id=key, proposal_id=proposal_id, action=action)
     return key
