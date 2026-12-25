@@ -1,3 +1,4 @@
+import os
 import re
 import shutil
 import subprocess
@@ -100,3 +101,11 @@ def test_second_local_check_waits_until_the_first_is_gone(tmp_path, killed):
     assert "Local preflight passed" in output
     first_run = ["first clock", "first check"] + ([] if killed else ["first clock"])
     assert log.read_text().splitlines() == [*first_run, "second clock", "second check", "second clock"]
+
+
+def test_a_commit_in_a_test_repo_starts_no_background_maintenance(tmp_path):
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    done = subprocess.run(["git", "-C", str(tmp_path), "-c", "user.name=t", "-c", "user.email=t@example.com",
+                           "commit", "-q", "--allow-empty", "-m", "c"],
+                          env=os.environ | {"GIT_TRACE": "1"}, capture_output=True, text=True, check=True)
+    assert "commit" in done.stderr and "maintenance" not in done.stderr
