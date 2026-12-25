@@ -210,11 +210,12 @@ check_with_budget() {
     (check) 9<&-
     end=$(monotonic_seconds)
     # The load is context for a slow run, not an excuse: the limit stays 60 seconds.
-    LC_ALL=C awk -v start="$start" -v end="$end" -v load="$load" -v cores="$cores" 'BEGIN {
+    # awk calls it before, because gawk refuses a variable named load.
+    LC_ALL=C awk -v start="$start" -v end="$end" -v before="$load" -v cores="$cores" 'BEGIN {
         elapsed = end - start
         printf "Local preflight took %.3fs (limit 60s; load %s on %s cores before the run)\n",
-            elapsed, load, cores
-        if (elapsed > 60 && load + 0 > cores / 2)
+            elapsed, before, cores
+        if (elapsed > 60 && before + 0 > cores / 2)
             print "The machine was busy: other processes use more than half the cores. " \
                   "Re-run when it is idle; this does not change the limit."
         exit (elapsed > 60)
