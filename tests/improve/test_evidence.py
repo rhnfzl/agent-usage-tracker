@@ -42,6 +42,22 @@ def write_log(path, records):
     return path
 
 
+@pytest.mark.parametrize("cwds, read", [
+    (["/other"] + ["/work"] * 9, 1), (["/work"] * 3 + ["/other"] + ["/work"] * 6, 4),
+    (["/work"] * 10, 10),
+])
+def test_project_read_stops_after_the_first_foreign_record(tmp_path, cwds, read):
+    path = write_log(tmp_path / "moving.jsonl", [
+        {"type": "user", "uuid": str(n), "cwd": cwd, "entrypoint": "sdk-cli",
+         "message": {"content": "next"}} for n, cwd in enumerate(cwds)])
+    evidence = read_session(path, "claude_code", workspace_allowed=lambda cwd: cwd == "/work")
+    lines = path.read_bytes().splitlines(keepends=True)
+    assert evidence["source"]["bytes"] == sum(map(len, lines[:read]))
+    assert evidence["observed_workspaces"] == sorted(set(cwds[:read]))
+    # The foreign record itself still counts, so an automated session is reported as automated.
+    assert evidence["origin"] == "automated"
+
+
 def test_claude_matches_results_and_preserves_unknown_calls(tmp_path):
     path = write_log(tmp_path / "session.jsonl", [
         {"type": "user", "sessionId": "session", "cwd": "/work", "message": {
