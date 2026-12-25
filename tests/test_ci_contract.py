@@ -4,12 +4,14 @@ import shutil
 import subprocess
 import sys
 import sysconfig
+import textwrap
 from pathlib import Path
 
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 HOSTED_CI = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+MAIN_CI = (ROOT / ".github" / "workflows" / "main.yml").read_text(encoding="utf-8")
 LOCAL_CI = (ROOT / "scripts" / "local-ci.sh").read_text(encoding="utf-8")
 
 
@@ -35,6 +37,48 @@ def test_required_gate_waits_for_every_validation_job():
     for job in jobs:
         result = re.search(rf"^ +(\w+): \${{{{ needs\.{job}\.result }}}}$", HOSTED_CI, re.M)
         assert result and f'test "${result[1]}" = success' in HOSTED_CI, f"the required gate ignores {job}"
+
+
+def test_main_push_runs_the_whole_ci_workflow_unless_the_lookup_says_same():
+    caller = MAIN_CI.split("\n  ci:\n", 1)[1]
+    assert "if: ${{ !cancelled() && needs.tested.outputs.same != 'true' }}\n" in caller
+    assert "uses: ./.github/workflows/ci.yml\n" in caller and "\n  workflow_call:\n" in HOSTED_CI
+    # The lookup reads the tested commit from this step name.
+    step = "Require every validation job to pass on "
+    assert f"- name: {step}${{{{ github.sha }}}}\n" in HOSTED_CI and f'"^{step}(?<sha>' in MAIN_CI
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the lookup runs in bash on an Ubuntu runner")
+@pytest.mark.parametrize(("changed", "same"), [
+    ({}, "true"),
+    ({"commits/tested": "echo other-tree"}, "false"),
+    ({"commits/landed --jq .parents": "true"}, "false"),
+    ({"/runs?": "true"}, "false"),
+    ({"/jobs?": "true"}, "false"),
+    ({"commits/landed --jq .tree": "echo tree; exit 1"}, "false"),
+    ({"commits/tested": "echo tree; exit 1"}, "false"),
+], ids=["same-tree", "other-tree", "squash", "no-green-run", "no-tested-commit", "landed-error", "tested-error"])
+def test_main_lookup_skips_only_for_the_tree_a_green_pull_request_run_tested(tmp_path, changed, same):
+    answers = {
+        "commits/landed --jq .tree": "echo tree",
+        "commits/landed --jq .parents": "echo head",
+        "/runs?": "echo 7",
+        "/jobs?": "echo tested",
+        "commits/tested": "echo tree",
+    } | changed
+    gh = tmp_path / "gh"
+    cases = "\n".join(f"*'{call}'*) {answer} ;;" for call, answer in answers.items())
+    gh.write_text(f'#!/bin/sh\ncase "$*" in\n{cases}\n*) exit 1 ;;\nesac\n', encoding="utf-8")
+    gh.chmod(0o755)
+    lookup = textwrap.dedent(MAIN_CI.split("        run: |\n", 1)[1].split("\n\n  ci:\n", 1)[0])
+    output = tmp_path / "output"
+    subprocess.run(
+        ["bash", "-e", "-c", lookup],
+        env={"PATH": f"{tmp_path}:/usr/bin:/bin", "GITHUB_SHA": "landed", "REPO": "repo", "GITHUB_OUTPUT": str(output)},
+        check=True,
+        timeout=30,
+    )
+    assert output.read_text(encoding="utf-8") == f"same={same}\n"
 
 
 @pytest.mark.parametrize("module_entrypoint", [False, True], ids=["console", "python-module"])
