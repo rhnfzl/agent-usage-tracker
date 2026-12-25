@@ -77,6 +77,36 @@ def project_session_files(home: Path, project: str) -> list[str]:
     return [str(f) for root in projects_dirs(home) for f in (root / name).glob("*.jsonl")]
 
 
+def _log_files(root: Path) -> list[str]:
+    """What glob finds for <root>/**/*.jsonl, in its order, but each folder is read once, not twice.
+    A linked folder is followed, but not again below itself, so a link loop ends."""
+    found: list[str] = []
+    stack: list[tuple[str, tuple[str, ...]]] = [(str(root), (os.path.realpath(root),))]
+    while stack:
+        folder, followed = stack.pop()
+        inner = []
+        try:
+            with os.scandir(folder) as entries:
+                for entry in entries:
+                    if entry.name.startswith("."):
+                        continue
+                    if os.path.normcase(entry.name).endswith(".jsonl"):
+                        found.append(entry.path)
+                    try:
+                        if entry.is_symlink():
+                            target = os.path.realpath(entry.path)
+                            if target not in followed and os.path.isdir(target):
+                                inner.append((entry.path, (*followed, target)))
+                        elif entry.is_dir():
+                            inner.append((entry.path, followed))
+                    except OSError:     # one bad entry must not hide the rest of the folder
+                        continue
+        except OSError:     # glob passes over an unreadable folder too
+            pass
+        stack += reversed(inner)
+    return found
+
+
 def is_interactive(path: str | Path) -> bool:
     """A main session started at a terminal (entrypoint cli), from its first records."""
     try:
@@ -483,6 +513,5 @@ def collect(cfg: Config, wm: dict[str, Any]) -> Iterator[Batch]:
         return _chunk_rows(path, base, lines, not off, cur, keys, skipped)
 
     for base in roots:
-        pattern = str(base / "**" / "*.jsonl")
-        yield from file_batches(NAME, listed(pattern, lambda: glob.glob(pattern, recursive=True)),
+        yield from file_batches(NAME, listed(str(base), lambda: _log_files(base)),
                                 wm["files"], _fresh_state, chunk_rows, _has_open_link_turn)
