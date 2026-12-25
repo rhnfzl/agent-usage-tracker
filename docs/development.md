@@ -32,7 +32,9 @@ uv run --no-sync pytest -q -n 3 --dist worksteal --max-worker-restart=0 --durati
 The [CI workflow](../.github/workflows/ci.yml) defines the hosted checks. The `CI required` check passes once all of them succeed.
 In GitHub's branch protection for `main`, require a pull request and the `CI required` check from GitHub Actions.
 Require branches to be up to date before merging, and apply the rule to administrators.
-CI also runs on `main` to verify the landed commit.
+After a merge, [CI on main](../.github/workflows/main.yml) checks whether the pull request run already tested exactly the files that landed.
+If it did, the matrix is skipped. In every other case, such as a squash merge or a GitHub API error, the full CI workflow runs on `main`.
+To run the full matrix on a skipped commit, choose "Re-run all jobs" on that run.
 SQL integration tests require a scratch database on a TimescaleDB server and `psql`, through `AUT_TEST_PG_DSN` with a literal IP address and port; otherwise those tests skip.
 
 ## Local preflight and packages

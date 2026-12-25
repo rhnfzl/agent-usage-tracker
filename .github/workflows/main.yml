@@ -1,0 +1,47 @@
+name: CI on main
+
+# A pull request run tests the merge of the PR into main. When a merge lands exactly those files, the
+# matrix would only repeat that run, so it is skipped. Any other push gets the full CI workflow.
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  tested:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      same: ${{ steps.lookup.outputs.same }}
+    steps:
+      # "Re-run all jobs" is a request for the full matrix, so only the first attempt may skip it.
+      - name: Look for a green pull request run on the same files
+        id: lookup
+        if: ${{ github.run_attempt == '1' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: repos/${{ github.repository }}
+        run: |
+          # An API error or a missing value ends the chain, and the full matrix runs.
+          # The last line compares the files the run checked out, whatever the PR's base was then.
+          same=false
+          if landed=$(gh api "$REPO/git/commits/$GITHUB_SHA" --jq .tree.sha) &&
+            head=$(gh api "$REPO/git/commits/$GITHUB_SHA" --jq '.parents[1].sha // empty') && [ -n "$head" ] &&
+            run=$(gh api "$REPO/actions/workflows/ci.yml/runs?event=pull_request&status=success&head_sha=$head&per_page=1" --jq '.workflow_runs[0].id // empty') && [ -n "$run" ] &&
+            tested=$(gh api "$REPO/actions/runs/$run/jobs?per_page=100" --jq '.jobs[] | select(.name == "CI required") | .steps[].name | capture("^Require every validation job to pass on (?<sha>[0-9a-f]{40})$").sha') && [ -n "$tested" ] &&
+            tree=$(gh api "$REPO/git/commits/$tested" --jq .tree.sha) && [ -n "$tree" ] && [ "$tree" = "$landed" ]
+          then
+            same=true
+          fi
+          echo "Pull request run: ${run:-none}, tested commit: ${tested:-none}, same files: $same"
+          echo "same=$same" >> "$GITHUB_OUTPUT"
+
+  ci:
+    needs: tested
+    if: ${{ !cancelled() && needs.tested.outputs.same != 'true' }}
+    uses: ./.github/workflows/ci.yml

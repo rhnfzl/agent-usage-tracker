@@ -1,9 +1,9 @@
 name: CI
 
 on:
-  push:
-    branches: [main]
   pull_request:
+  # main.yml calls this for a push to main whose files no pull request run has tested.
+  workflow_call:
 
 permissions:
   contents: read
@@ -137,7 +137,8 @@ jobs:
     needs: [test, test-macos, sink-sql, evidence-mcp, lint]
     if: ${{ always() }}
     steps:
-      - name: Require every validation job to pass
+      # main.yml reads the tested commit from this name.
+      - name: Require every validation job to pass on ${{ github.sha }}
         env:
           TEST: ${{ needs.test.result }}
           TEST_MACOS: ${{ needs.test-macos.result }}

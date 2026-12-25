@@ -1,6 +1,6 @@
 # Agent Usage Tracker (`aut`)
 
-[![CI](https://github.com/rhnfzl/agent-usage-tracker/actions/workflows/ci.yml/badge.svg)](https://github.com/rhnfzl/agent-usage-tracker/actions/workflows/ci.yml)
+[![CI](https://github.com/rhnfzl/agent-usage-tracker/actions/workflows/main.yml/badge.svg)](https://github.com/rhnfzl/agent-usage-tracker/actions/workflows/main.yml)
 [![PyPI](https://img.shields.io/pypi/v/agent-usage-tracker)](https://pypi.org/project/agent-usage-tracker/)
 [![MIT license](https://img.shields.io/badge/license-MIT-green)](https://github.com/rhnfzl/agent-usage-tracker/blob/main/LICENSE)
 

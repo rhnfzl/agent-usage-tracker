@@ -4,7 +4,7 @@ name: Re-run lost runners
 # before any step ran, and the CI run goes red with no test failure. Start only those jobs again.
 on:
   workflow_run:
-    workflows: [CI]
+    workflows: [CI, CI on main]
     types: [completed]
 
 permissions: {}
@@ -23,9 +23,10 @@ jobs:
           RUN: repos/${{ github.repository }}/actions/runs/${{ github.event.workflow_run.id }}
           ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
         run: |
-          # A lost job is cancelled with no runner. "CI required" only repeats the other results.
+          # A lost job is cancelled with no runner. "CI required" only repeats the other results,
+          # and is named "ci / CI required" when main.yml calls the CI workflow.
           verdict=$(gh api "$RUN/attempts/$ATTEMPT/jobs?per_page=100" --jq '
-            [.jobs[] | select(.name != "CI required" and .conclusion != "success" and .conclusion != "skipped")]
+            [.jobs[] | select((.name | endswith("CI required") | not) and .conclusion != "success" and .conclusion != "skipped")]
             | if length == 0 then "none"
               elif all(.conclusion == "cancelled" and (.runner_id // 0) == 0) then "lost"
               else "real" end')
