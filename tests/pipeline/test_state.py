@@ -156,6 +156,30 @@ def test_a_save_never_rolls_back_another_process_watermark() -> None:
         assert json.loads(p.read_text())["collectors"] == {"label": {"t": "new"}}
 
 
+def test_an_unchanged_save_leaves_the_file_alone() -> None:
+    disk = {"collectors": {"pi": {"files": {"/x": {"off": 1}}}, "codex": {}}, "extra": 1}
+    with _state_file(json.dumps(disk)) as p:
+        def writes(collectors: object, *names: str) -> bool:
+            before = p.read_bytes(), p.stat().st_ino, p.stat().st_mtime_ns
+            save_state({"collectors": collectors}, iter(names))
+            return (p.read_bytes(), p.stat().st_ino, p.stat().st_mtime_ns) != before
+
+        assert not writes(load_state()["collectors"], "pi", "codex", "gone")
+        assert not writes({"pi": {"files": {}}}, "gone")            # only the named entries count
+        assert writes({"pi": {"files": {"/x": {"off": 2}}}}, "pi")
+        assert writes({"new": None}, "new")
+        assert writes({}, "codex")
+        assert json.loads(p.read_text()) == {
+            "collectors": {"pi": {"files": {"/x": {"off": 2}}}, "new": None}, "extra": 1}
+        for bad in ("{cut", "[1]", '{"collectors": 5}'):
+            p.write_text(bad)
+            assert writes({}, "pi")
+            assert json.loads(p.read_text())["collectors"] == {}
+        p.unlink()
+        save_state({"collectors": {}}, [])
+        assert p.read_text() == '{"collectors":{}}'
+
+
 def test_a_read_error_keeps_a_good_state_file(monkeypatch) -> None:
     good = json.dumps({"collectors": {"label": {"steer_intent": "x"}}})
     with _state_file(good) as p:
