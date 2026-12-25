@@ -522,7 +522,9 @@ def _read_chat(path: str, prev: dict[str, Any], keys: RepoKeys) -> tuple[list[An
     source = _closed_source(path)
     # shortcut: cached closed data skips lock checks, require SQLite opens for fresh lock health.
     if source is not None and _closed_checkpoint(prev) and prev.get("closed_source") == source:
-        return None
+        # Payloads missing from a cached store still count in every scan's warning.
+        missing = prev.get("closed_missing")
+        return ([], prev, Counter(missing_payloads=missing)) if missing else None
     con = connect_ro(path)
     if con is None:
         raise sqlite3.OperationalError("store could not be opened")
@@ -530,13 +532,17 @@ def _read_chat(path: str, prev: dict[str, Any], keys: RepoKeys) -> tuple[list[An
         # A deep copy: only advance_watermark() may publish this chat's state into the watermark.
         cur = copy.deepcopy(prev)
         cur.pop("closed_source", None)
+        cur.pop("closed_missing", None)
         meta = chat_meta(con)
         if meta is None:
             return ([], cur, Counter()) if cur != prev else None
         events, errs = _closed_turn_rows(path, con, meta, cur, time.time() - _mtime(path) >= IDLE_S, keys)
         cur["root"] = meta.get("latestRootBlobId")
-        if not errs and _closed_checkpoint(cur) and source is not None and source == _closed_source(path):
+        if errs.keys() <= {"missing_payloads"} and _closed_checkpoint(cur) \
+                and source is not None and source == _closed_source(path):
             cur["closed_source"] = source
+            if errs:
+                cur["closed_missing"] = errs["missing_payloads"]
         return events, cur, errs
     finally:
         con.close()

@@ -181,21 +181,41 @@ monotonic_seconds() {
     perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC -e 'printf "%.9f\n", clock_gettime(CLOCK_MONOTONIC)'
 }
 
+hold_check_lock() {
+    # Checks that run together slow each other past the limit. The lock is a folder of this user
+    # outside TMPDIR, which some callers set per run. It is only opened for reading, so a link that
+    # another user puts in /tmp cannot make us write to a file.
+    local dir
+    dir=/tmp/aut-preflight.$(id -u)
+    mkdir -p -m 700 "$dir"
+    exec 9<"$dir"
+    # macOS has no flock command. The lock belongs to fd 9 of this shell and ends with the shell.
+    perl -MFcntl=:flock -e '
+        open(my $lock, "<&=", 9) or die "local-ci: cannot use $ARGV[0]: $!\n";
+        (stat $lock)[4] == $< or die "local-ci: $ARGV[0] belongs to another user\n";
+        exit if flock($lock, LOCK_EX | LOCK_NB);
+        print STDERR "Waiting for another local check to finish; the 60s limit starts after the wait\n";
+        flock($lock, LOCK_EX) or die "local-ci: cannot lock $ARGV[0]: $!\n"' "$dir"
+}
+
 check_with_budget() {
     local start end load cores
+    hold_check_lock
     # The load before the run is other processes' load; during the run it includes our own workers.
     load=$(uptime | sed -E 's/.*load averages?: *//; s/,/ /g' | awk '{print $1}')
     cores=$(getconf _NPROCESSORS_ONLN)
     start=$(monotonic_seconds)
     # The check owns its scratch directory. Its EXIT trap runs before we read the end time.
-    (check)
+    # Without fd 9, a process that a test leaves behind cannot keep the lock.
+    (check) 9<&-
     end=$(monotonic_seconds)
     # The load is context for a slow run, not an excuse: the limit stays 60 seconds.
-    LC_ALL=C awk -v start="$start" -v end="$end" -v load="$load" -v cores="$cores" 'BEGIN {
+    # awk calls it before, because gawk refuses a variable named load.
+    LC_ALL=C awk -v start="$start" -v end="$end" -v before="$load" -v cores="$cores" 'BEGIN {
         elapsed = end - start
         printf "Local preflight took %.3fs (limit 60s; load %s on %s cores before the run)\n",
-            elapsed, load, cores
-        if (elapsed > 60 && load + 0 > cores / 2)
+            elapsed, before, cores
+        if (elapsed > 60 && before + 0 > cores / 2)
             print "The machine was busy: other processes use more than half the cores. " \
                   "Re-run when it is idle; this does not change the limit."
         exit (elapsed > 60)

@@ -226,7 +226,8 @@ def audit(store: Store, home: Path, *, days: int = 7, limit: int = 40,
             else:
                 evidence = read_session(candidate, agent, max_bytes=max_bytes, since_epoch=since,
                                         imports=imports, exclude_automated=True, recent=True,
-                                        capture_full=capture_full, track_workspaces=project is not None,
+                                        capture_full=capture_full,
+                                        workspace_allowed=matches_workspace if project else None,
                                         track_native_items=agent == "codex" and bool(mirrors),
                                         turn_revision=turn_revision)
         except (OSError, ValueError, TypeError, OverflowError, sqlite3.DatabaseError, AutError):

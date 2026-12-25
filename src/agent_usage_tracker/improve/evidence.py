@@ -201,8 +201,8 @@ def read_session(path: Path, agent: str, max_bytes: int = BYTE_LIMIT,
                  since_epoch: float | None = None,
                  imports: dict[str, datetime] | None = None, *,
                  exclude_automated: bool = False, recent: bool = False,
-                 capture_full: bool = False, track_workspaces: bool = False,
-                 track_native_items: bool = False,
+                 capture_full: bool = False, track_native_items: bool = False,
+                 workspace_allowed: Callable[[object], bool] | None = None,
                  turn_revision: Callable[[str, str], dict[str, Any]] | None = None
                  ) -> dict[str, Any] | None:
     if agent not in {"claude_code", "codex", "pi"} or max_bytes < 1:
@@ -291,7 +291,10 @@ def read_session(path: Path, agent: str, max_bytes: int = BYTE_LIMIT,
                 offset += len(raw)
 
     records = _recent_records(path, max_bytes, observation) if recent else prefix_records()
+    foreign = False
     for line, offset, raw in records:
+        if foreign:     # one record late, so the foreign record still sets the origin
+            break
         prefix_omitted = recent and observation["size"] > max_bytes
         if used + len(raw) > max_bytes:
             counts["byte_cap_reached"] = 1
@@ -312,10 +315,12 @@ def read_session(path: Path, agent: str, max_bytes: int = BYTE_LIMIT,
             turn_started_at = None
             continue
         kind = record.get("type")
-        if track_workspaces:
+        if workspace_allowed:
             context = dict_or_empty(record.get("payload")) if agent == "codex" else record
-            if (workspace := context.get("cwd")) and isinstance(workspace, str):
+            workspace = context.get("cwd")
+            if workspace and isinstance(workspace, str) and workspace not in workspaces:
                 workspaces.add(workspace)
+                foreign = not workspace_allowed(workspace)
         if agent == "pi":
             if line == 1:
                 if kind != "session" or not isinstance(record.get("id"), str):
@@ -645,7 +650,7 @@ def read_session(path: Path, agent: str, max_bytes: int = BYTE_LIMIT,
             "origin": origin, "model": model, "events": events, "coverage": coverage,
             **({"native_item_turns": {key: sorted(turns) for key, turns in item_turns.items()}}
                if item_turns else {}),
-            **({"observed_workspaces": sorted(workspaces)} if track_workspaces else {}),
+            **({"observed_workspaces": sorted(workspaces)} if workspace_allowed else {}),
             "source": {"path": str(path), "sha256": digest.hexdigest(), "bytes": used,
                        "ranges": ranges,
                        "size": observation["size"] if recent else path.stat().st_size}}

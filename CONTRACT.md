@@ -687,8 +687,9 @@ The newest complete scan resets the day's baseline. Rows at or after that baseli
 greatest count, then complete status, then timestamp. This preserves partial increases and permits
 an explicit full-source lower-count reset. Deploy this column and view before upgrading collectors.
 
-Partial runs retain a degraded heartbeat and remain retry-eligible after 6 h. Only a fresh complete
-run advances `last_ok`; normal complete scans are due after 20 h. A manual command always runs.
+Partial runs retain a degraded heartbeat and remain retry-eligible after 6 h, or after 20 h once
+reads have stayed partial for two days. Only a fresh complete run advances `last_ok`; normal
+complete scans are due after 20 h. A manual command always runs.
 Only counts and completeness leave the machine. No raw repo name, SHA, email or message is sent,
 printed or saved in the cache. Each run that is not a dry run
 sends one `agents.collector_scan` row, collector `git_days`, `events` = days written, also when

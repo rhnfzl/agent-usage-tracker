@@ -1,6 +1,9 @@
+import io
 import json
 import shlex
 import subprocess
+import sys
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -137,6 +140,56 @@ def test_hook_cli_defaults_to_record_only(repo, tmp_path, monkeypatch, capsys):
     assert main(["advise", "claude-hook", "--project", str(project), "--root", str(root)]) == 0
     assert json.loads(capsys.readouterr().out) == {}
     assert recent(root)[0]["mode"] == "record"
+
+
+def test_console_script_answers_other_commands_without_the_cli():
+    from agent_usage_tracker.improve.advice_setup import CLIENTS
+
+    payload = batch("/work/project", ("use-one", "ls", "\x1b[1mREADME.md\x1b[0m"))
+    code = ("import sys; from agent_usage_tracker.entry import main; status = main(); "
+            "sys.exit(status or 'agent_usage_tracker.cli' in sys.modules)")
+    for client in CLIENTS:
+        done = subprocess.run([sys.executable, "-c", code, "advise", "hook", "--client", client,
+                               "--mode", "show"], input=payload, capture_output=True)
+        assert (done.returncode, done.stdout.split(), done.stderr) == (0, [b"{}"], b"")
+
+
+def test_installed_commands_start_in_the_light_entry_module():
+    project = tomllib.loads((Path(__file__).parents[2] / "pyproject.toml").read_text(encoding="utf-8"))
+    assert set(project["project"]["scripts"].values()) == {"agent_usage_tracker.entry:main"}
+
+
+@pytest.mark.parametrize("change", [
+    lambda raw: raw,
+    lambda raw: raw.replace(b"pytest", rb"\u0070ytest"),
+    lambda raw: raw.replace(b"pytest", rb"pyt\u0065st"),
+    lambda raw: raw.decode().encode("utf-16"),
+    lambda raw: raw.decode().encode("utf-32-le"),
+], ids=["plain", "escaped-p", "escaped-e", "utf-16", "utf-32"])
+def test_console_script_still_records_every_spelling_of_pytest(repo, tmp_path, monkeypatch, capsys,
+                                                               change):
+    from agent_usage_tracker import entry
+    from agent_usage_tracker.improve.advice_hook import recent
+
+    root = tmp_path / "private"
+    raw = change(batch(repo[0], ("use-one", "pytest -q", FAILURE)))
+    monkeypatch.setattr("sys.stdin", io.TextIOWrapper(io.BytesIO(raw)))
+    monkeypatch.setattr("sys.argv", ["aut", "advise", "hook", "--root", str(root)])
+    assert entry.main() == 0
+    assert capsys.readouterr().out == "{}\n"
+    assert len(recent(root)) == 1
+
+
+@pytest.mark.parametrize("options", [["--client", "other"], ["--mode"], ["--unknown", "x"],
+                                     ["--project", "--mode"], ["--help"]])
+def test_console_script_leaves_unusual_hook_options_to_the_parser(monkeypatch, capsys, options):
+    from agent_usage_tracker import entry
+
+    monkeypatch.setattr("sys.stdin", io.TextIOWrapper(io.BytesIO(b"{}")))
+    monkeypatch.setattr("sys.argv", ["aut", "advise", "hook", *options])
+    with pytest.raises(SystemExit) as stopped:
+        entry.main()
+    assert stopped.value.code == (0 if options == ["--help"] else 2)
 
 
 def test_workflow_lookup_requires_an_unambiguous_inline_ci_step(repo):

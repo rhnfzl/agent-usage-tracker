@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from ..config import AutError
+from ..entry import HOOK_LIMIT
 from ..label.core import data_dir
 from .advice_setup import CLIENTS
 
@@ -102,7 +103,7 @@ def run(args: argparse.Namespace) -> None:
         if any(row["status"] == "unavailable" for row in receipts):
             raise AutError("advise: one or more client configs could not be updated")
         return
-    from .advice_hook import HOOK_LIMIT, handle_batch, record_acceptance
+    from .advice_hook import handle_batch, record_acceptance
 
     root = args.root or advice_root()
     if args.advice_cmd == "acceptance":

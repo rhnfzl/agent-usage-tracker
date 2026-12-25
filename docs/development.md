@@ -52,6 +52,7 @@ It uses a disposable TimescaleDB container on a random loopback port.
 The preflight defaults to Python 3.11. Set `AUT_CI_PYTHON` to test another supported version.
 For the Mac batch publisher, pass `./scripts/local-ci.sh quick` as `--light` and `./scripts/local-ci.sh check` as `--full`.
 The full local preflight fails above 60 seconds, including dependency setup and cleanup.
+Only one full check per user runs at a time. A second one waits for the first, and that wait does not count toward the limit.
 To stay inside that limit on macOS, the preflight keeps its scratch under `aut.noindex/` (Spotlight skips it) and puts the real `git` binary ahead of the `/usr/bin/git` shim, which launches git twice per call.
 The summary line prints the load before the run, so a slow result on a busy machine is explained; the limit does not change.
 Successful unit-test scratch directories are removed as the tests finish.
