@@ -2,6 +2,7 @@ import json
 import subprocess
 import sys
 import threading
+from datetime import datetime
 
 import pytest
 
@@ -283,6 +284,21 @@ def test_an_unreadable_target_is_not_marked_stale(store, tmp_path, monkeypatch):
     with pytest.raises(AutError, match="cannot be read now"):
         decide.accept(store, key)
     assert store.keys("decisions") == []
+
+
+def test_the_later_of_two_decisions_in_one_clock_tick_wins(store, tmp_path, monkeypatch):
+    class Stopped(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 1, 1, tzinfo=tz)
+
+    monkeypatch.setattr(decide, "datetime", Stopped)
+    _, key = proposal(store, tmp_path, group_key="g")
+    for n in range(12):         # the record ids are hashes, so a tie would go either way
+        decide._record(store, key, store.get("proposals", key), "stale", reason=f"s{n}")
+        decide._record(store, key, store.get("proposals", key), "reject", reason=f"r{n}")
+        assert decide.decisions(store)[key]["reason"] == f"r{n}"
+    assert decide.group_status(store)["g"] == "rejected on 2026-01-01"
 
 
 def test_a_stale_proposal_can_still_be_rejected(store, tmp_path):
