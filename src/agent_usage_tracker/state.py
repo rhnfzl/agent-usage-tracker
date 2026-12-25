@@ -105,23 +105,30 @@ def save_state(state: dict[str, Any], names: Iterable[str]) -> None:
     disk now. A scan and a long `aut label run` each hold a copy from when they started; writing
     that copy back whole would roll the other's watermarks back. Two runs of one collector still
     race on its own entry, which costs a re-read at most: the sink dedups on event_id. A read error
-    raises, because the file may hold other collectors' good watermarks."""
+    raises, because the file may hold other collectors' good watermarks. A save that changes
+    nothing leaves the file alone: every collector saves after each scan, and the file can be large."""
     path = state_path()
     with _locked(path):
         try:
             disk = json.loads(path.read_text(encoding="utf-8"))
         except (FileNotFoundError, ValueError):
             disk = {}
+        changed = False
         if not isinstance(disk, dict):
             disk = {}
-        if not isinstance(disk.get("collectors"), dict):
+        if not isinstance(disk.get("collectors"), dict):    # also a missing or corrupt file
             disk["collectors"] = {}
+            changed = True
+        saved = disk["collectors"]
         for name in names:
             if name in state["collectors"]:
-                disk["collectors"][name] = state["collectors"][name]
-            else:
-                disk["collectors"].pop(name, None)
-        atomic_write_text(path, json.dumps(disk, indent=1))
+                changed |= name not in saved or saved[name] != state["collectors"][name]
+                saved[name] = state["collectors"][name]
+            elif name in saved:
+                del saved[name]
+                changed = True
+        if changed:
+            atomic_write_text(path, json.dumps(disk, separators=(",", ":")))
 
 
 def warn_if_group_readable(path: Path) -> None:
