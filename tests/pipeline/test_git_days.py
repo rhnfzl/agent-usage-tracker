@@ -8,8 +8,8 @@ Locks the rules:
     only counted in the summary unless --allow-lower;
   - a partial scan (a missing root, a failed host, folder or store, an old remote git), zero stores
     or under half the best recent run's stores writes nothing and keeps the last good state;
-  - `aut scan` runs it at most once per 20 h when enabled, retries a failure after 6 h, and its
-    failure never fails the scan;
+  - `aut scan` runs it at most once per 20 h when enabled, retries a failure after 6 h (a
+    source that stays unreadable for two days: once per 20 h), and its failure never fails the scan;
   - no repo name, SHA or email reaches the output.
 """
 
@@ -527,6 +527,44 @@ def test_partial_attempt_uses_six_hour_retry_despite_recent_complete_run(world, 
                         {'stores': 1, 'failed': 1, 'written': 0})
     git_days.run_if_due(_cfg(world), now=NOW + timedelta(hours=7))
     assert calls == [1]
+
+
+def test_a_source_that_stays_down_is_retried_daily_and_a_fresh_failure_after_six_hours(
+        world, monkeypatch):
+    cfg = _cfg(world, git_days_remotes=(("local", ("~/projects",)),))
+    remote = "failed"
+    monkeypatch.setattr(git_days, "_scan_local", lambda c, t, f: (
+        setattr(f, "stores", 1), f.commits.update({"local": date(2026, 11, 2)})))
+    monkeypatch.setattr(git_days, "_scan_remote",
+                        lambda i, h, r, c, t, f: setattr(f, remote, 1))
+    (world / "state.json").write_text(json.dumps({"collectors": {"git_days": {
+        "last_ok": (NOW - timedelta(days=9)).isoformat(), "remote_scan_version": 1}}}))
+    real, ran = git_days.run, []
+
+    def scans(start: int, end: int, fail: bool = False) -> list[int]:
+        """The hours at which a scan every 3 h ran git-days."""
+        ran.clear()
+        for hour in range(start, end, 3):
+            now = NOW + timedelta(hours=hour)
+
+            def run(cfg, dry_run):
+                ran.append(hour)
+                if fail:
+                    raise AutError("database down")
+                return real(cfg, dry_run=dry_run, now=now, tz=TZ)
+
+            monkeypatch.setattr(git_days, "run", run)
+            git_days.run_if_due(cfg, now=now)
+        return list(ran)
+
+    with _fake_psycopg(_stored_rows(monkeypatch, {})):
+        assert scans(0, 48) == [0, 6, 12, 18, 24, 30, 36, 42]   # a long gap before it is no reason
+        assert scans(48, 120) == [63, 84, 105]
+        assert scans(120, 139, fail=True) == [126, 132, 138]    # a new kind of failure
+        remote = "stores"
+        assert scans(141, 150) == [144]                         # the host is back
+        remote = "failed"
+        assert scans(150, 180) == [165, 171, 177]
 
 
 @pytest.mark.parametrize("remotes,current_version,limit,immediate", [
