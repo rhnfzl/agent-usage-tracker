@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from collections import Counter
 from dataclasses import dataclass
@@ -348,34 +349,35 @@ def t3_context(home: Path, sessions: set[str], want: set[str],
         return out
     try:
         with t3.connection(home) as con:
-            placeholders = ','.join('?' for _ in threads)
-            condition = f'thread_id IN ({placeholders})'
-            params: tuple[Any, ...] = threads
+            condition = "thread_id=?"
+            limit: tuple[str, ...] = ()
             if until is not None:
-                condition += ' AND julianday(created_at)<julianday(?)'
-                params += (until.isoformat(),)
-            rows = t3._read(con, f"SELECT message_id,thread_id,run_id,role,created_at,payload_json "
-                                f"FROM {t3._PREFIX}messages WHERE {condition} "
-                                "ORDER BY created_at,message_id", params)
-            by_thread: dict[str, list[tuple[str | None, str, int | None]]] = {}
-            counts: Counter[str] = Counter()
-            for mid, tid, runid, role, ts, raw in rows:
-                if "t3:" + tid not in sessions or not _in_time({"timestamp": ts}, until):
-                    continue
-                payload = t3._payload(raw)
-                text_value = payload.get("text")
-                text = text_value if isinstance(text_value, str) else ""
-                if role == "user":
-                    if not t3.confirmed_human(payload):
-                        # An automated message ends any prior human reply interval.
-                        by_thread.setdefault(tid, []).append(("", "", None))
+                condition += " AND julianday(created_at)<julianday(?)"
+                limit = (until.isoformat(),)
+            # One thread per query, all in connection()'s one transaction: the read limits must not
+            # depend on how many threads are asked for.
+            for tid in threads:
+                events: list[tuple[str | None, str, int | None]] = []
+                ordinal = 0
+                # Several paths in one json_extract keep JSON escapes, so half an emoji still decodes.
+                for mid, role, ts, raw in t3._read(con,
+                        "SELECT message_id,role,created_at,json_extract(payload_json,"
+                        "'$.text','$.createdBy','$.creationSource') AS fields "
+                        f"FROM {t3._PREFIX}messages WHERE {condition} "
+                        "ORDER BY created_at,message_id", (tid, *limit)):
+                    if not _in_time({"timestamp": ts}, until):
                         continue
-                    counts[tid] += 1
-                    by_thread.setdefault(tid, []).append(
-                        (make_event_id("t3", "steer", mid), text, counts[tid]))
-                elif role == "assistant":
-                    by_thread.setdefault(tid, []).append((None, text, None))
-            for events in by_thread.values():
+                    text_value, author, source = json.loads(raw)
+                    text = text_value if isinstance(text_value, str) else ""
+                    if role == "user":
+                        if not t3.confirmed_human({"createdBy": author, "creationSource": source}):
+                            # An automated message ends any prior human reply interval.
+                            events.append(("", "", None))
+                            continue
+                        ordinal += 1
+                        events.append((make_event_id("t3", "steer", mid), text, ordinal))
+                    elif role == "assistant":
+                        events.append((None, text, None))
                 out.update(_join(events, want))
     except (OSError, sqlite3.Error, ValueError, TypeError) as exc:
         raise CollectorUnavailable("t3: local context unavailable") from exc
