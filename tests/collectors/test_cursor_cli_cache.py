@@ -332,7 +332,7 @@ def test_windows_reads_unchanged_closed_store_instead_of_trusting_cache(
     ("message_truncated_protobuf", {"malformed_records": 1}),
     ("message_protobuf", {}),
 ])
-def test_required_source_gaps_remain_visible_and_uncached(tmp_path, monkeypatch, gap, expected):
+def test_required_source_gaps_remain_visible_and_only_missing_payloads_cache(tmp_path, monkeypatch, gap, expected):
     path, opened = chat(tmp_path, monkeypatch)
     assistant = _blob(_calls(("read", "Read", {})))
     with sqlite3.connect(path) as writer:
@@ -355,14 +355,51 @@ def test_required_source_gaps_remain_visible_and_uncached(tmp_path, monkeypatch,
         rows = _collect(tmp_path, watermark)
     assert any(row.kind == "human" for row in rows)
     assert first.skipped == expected
-    if expected:
-        assert "closed_source" not in watermark["chats"][str(path)]
-        with capture() as second:
-            assert _collect(tmp_path, watermark) == []
-        assert second.skipped == expected
+    cached = "malformed_records" not in expected and os.name != "nt"
+    assert ("closed_source" in watermark["chats"][str(path)]) == cached
+    before = copy.deepcopy(watermark)
+    with capture() as second:
+        assert _collect(tmp_path, watermark) == []
+    assert second.skipped == expected
+    assert watermark == before
+    assert len(opened) == (1 if cached else 2)
+
+
+@pytest.mark.parametrize("wal", [False, True])
+def test_restored_payload_is_read_again_and_clears_the_gap(tmp_path, monkeypatch, wal):
+    path, opened = chat(tmp_path, monkeypatch)
+    assistant = _blob(_calls(("read", "Read", {})))
+    writer = sqlite3.connect(path)
+    try:
+        if wal:
+            writer.execute("PRAGMA journal_mode=WAL")
+            writer.execute("PRAGMA wal_autocheckpoint=0")
+        [(payload,)] = writer.execute("SELECT data FROM blobs WHERE id=?", (assistant,)).fetchall()
+        writer.execute("DELETE FROM blobs WHERE id=?", (assistant,))
+        writer.commit()
+        old = time.time() - 7200
+        for source in (path, Path(str(path) + "-wal")):
+            if source.exists():
+                os.utime(source, (old, old))
+        watermark = {}
+        with capture() as gap:
+            _collect(tmp_path, watermark)
+        assert gap.skipped == {"missing_payloads": 1}
+
+        writer.execute("INSERT INTO blobs VALUES (?, ?)", (assistant, payload))
+        writer.commit()
+        for source in (path, Path(str(path) + "-wal")):
+            if source.exists():
+                os.utime(source, (old, old))
+        with capture() as restored:
+            rows = _collect(tmp_path, watermark)
+        assert restored.skipped == {}
+        [turn] = [row for row in rows if row.kind == "turn"]
+        assert turn.attrs["by_tool"] == {"Read": 1}
         assert len(opened) == 2
-    elif os.name != "nt":
-        assert "closed_source" in watermark["chats"][str(path)]
+        assert "closed_missing" not in watermark["chats"][str(path)]
+    finally:
+        writer.close()
 
 
 @pytest.mark.parametrize("payload", [9223372036854775807, 8])
