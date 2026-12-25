@@ -22,7 +22,7 @@ from typing import Any
 from unittest import mock
 
 import pytest
-from hypothesis import assume, given, settings, strategies as st
+from hypothesis import assume, example, given, settings, strategies as st
 
 from agent_usage_tracker import event, repo_keys
 from agent_usage_tracker import scan as scan_module
@@ -207,8 +207,9 @@ TYPED_SPEC = st.builds(
 
 def _claude_human_ts(specs: list[tuple[bool, dict[str, Any]]]) -> tuple[set[str], set[str]]:
     """(timestamps of the human rows collected, timestamps of the records meant as typed)."""
-    records, typed = [], set()
-    for i, (is_typed, fields) in enumerate(specs):
+    # A model call makes this a working session, even when the only typed command is /usage.
+    records, typed = [_dump(_assistant("initial", 0))], set()
+    for i, (is_typed, fields) in enumerate(specs, start=1):
         record = _user(i, "")
         record.update(fields)
         if record.get("entrypoint") is None:
@@ -332,6 +333,7 @@ HARNESS_TURN = st.one_of(
 
 @settings(max_examples=50)
 @given(st.lists(st.one_of(TYPED_SPEC, HARNESS_TURN.map(lambda f: (False, f))), max_size=8))
+@example([(True, {"message": {"role": "user", "content": "<command-name>/usage</command-name>"}})])
 def test_claude_tool_results_harness_text_and_sdk_programs_are_not_typed(specs) -> None:
     """be67f22: role=user records nobody typed (tool_result lists, task notifications,
     command stdout, interrupt notices, meta/compact/sidechain lines, SDK-driven sessions) were

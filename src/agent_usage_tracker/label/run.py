@@ -71,8 +71,8 @@ class _Run:
 def _window(name: str, wm: dict[str, Any], since: datetime | None, now: datetime,
             ready: datetime | None = None, *, tz: tzinfo, mature_outcomes: bool = False,
             ) -> tuple[datetime, datetime | None]:
-    """(since, until) of one task. until None: up to now, and the watermark becomes the newest
-    unit's ts. A day task covers whole past days (see _day_window)."""
+    """(since, until) of one task. until None: up to now, and the watermark becomes just
+    past the newest unit's ts. A day task covers whole past days (see _day_window)."""
     window = TASKS[name].window
     if window == "recent":
         if since:
@@ -209,8 +209,11 @@ def _run_task(run: _Run, task: Task, choice: Choice, backend: Backend, since: da
         c["cut"] = 1
         _flush(run, task, key, pending, cut.ts)
     else:
-        _flush(run, task, key, pending,
-               until.isoformat() if until else (reqs[-1].ts if reqs else None))
+        # Units start at the watermark, so pass the last one or every run scores it again.
+        # shortcut: a unit that arrives later with exactly that ts is skipped, like any older one.
+        past = until or (datetime.fromisoformat(reqs[-1].ts) + timedelta(microseconds=1)
+                         if reqs else None)
+        _flush(run, task, key, pending, past.isoformat() if past else None)
     return c
 
 

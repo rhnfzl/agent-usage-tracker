@@ -174,6 +174,32 @@ def test_t3_label_context_reads_only_requested_session(tmp_path):
     c.close()
 
 
+def test_t3_label_context_read_limit_is_per_thread(tmp_path, monkeypatch):
+    from agent_usage_tracker.event import make_event_id
+    from agent_usage_tracker.label import tasks
+
+    c = database(tmp_path)
+    steers = []
+    for i in range(20):
+        payload = {"createdBy": "user", "creationSource": "web", "text": "half emoji \ud83d",
+                   "unused": "x" * 1000}
+        c.execute(f"INSERT INTO {P}messages VALUES (?,?,?,?,?,?,?)",
+                  (f"m{i}", f"thread{i}", None, None, "user", T + "01Z", json.dumps(payload)))
+        steers.append({"agent": "t3", "session_id": f"t3:thread{i}",
+                       "event_id": make_event_id("t3", "steer", f"m{i}")})
+    c.commit()
+    c.close()
+    monkeypatch.setattr(t3, "_MAX_QUERY_BYTES", 500)
+    found = tasks.Source(config(tmp_path), local_context=True)._other_context(steers, NOW)
+    assert {eid: value.text for eid, value in found.items()} == {
+        steer["event_id"]: "half emoji \ud83d" for steer in steers}
+
+    # One thread over the limit still fails closed, and the message names the cause.
+    monkeypatch.setattr(t3, "_MAX_QUERY_BYTES", 10)
+    with pytest.raises(tasks.SourceUnavailable, match=r"^t3: local context unavailable \(ValueError\)$"):
+        tasks.Source(config(tmp_path), local_context=True)._other_context(steers, NOW)
+
+
 def test_humans_only_private_and_acknowledged(tmp_path):
     c = database(tmp_path, wal=True)
     message(c)

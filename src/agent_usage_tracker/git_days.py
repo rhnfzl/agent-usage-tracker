@@ -47,6 +47,7 @@ MIN_STORE_SHARE = 0.5
 KEEP_STORES = 5                     # good runs whose best store count the share rule uses
 DUE_AFTER = timedelta(hours=20)
 RETRY_AFTER = timedelta(hours=6)    # after an attempt that failed or was refused
+LONG_PARTIAL = timedelta(days=2)    # reads partial for this long: a source is down, retry at DUE_AFTER
 _REMOTE_SCAN_VERSION = 1           # retry older partial remote reads once after this repair
 SSH_CONNECT_S = 10
 REMOTE_TIMEOUT_S = 900
@@ -422,7 +423,11 @@ def _collect(cfg: Config, now: datetime, tz: tzinfo, dsn: str | None, beat: JobB
     wm.update(last_attempt=now.isoformat(), partial_pending=partial)
     if partial:
         beat.status, beat.error = 'degraded', 'GitSourcesPartial'
+        if not deferred:            # remotes skipped on purpose say nothing about a source being down
+            wm.update(partial_since=wm.get("partial_since") or now.isoformat(),
+                      last_partial=now.isoformat())
     else:
+        wm.pop("partial_since", None)
         wm.update(stores=([] if allow_lower else prev)[-(KEEP_STORES - 1):] + [found.stores],
                   last_ok=now.isoformat())
     save_state(state, [NAME])
@@ -461,7 +466,8 @@ def _older(stamp: object, now: datetime, gap: timedelta) -> bool:
 def run_if_due(cfg: Config, now: datetime | None = None, *,
                defer_remotes_until: date | None = None) -> None:
     """From `aut scan`: once the last good run is DUE_AFTER old and the last attempt RETRY_AFTER
-    old. A fixed remote reader retries older partial attempts once. Never fails the scan.
+    old, or DUE_AFTER when that attempt was one more partial read after LONG_PARTIAL of them. A
+    fixed remote reader retries older partial attempts once. Never fails the scan.
     A manual `aut git-days` calls run() and always runs."""
     if not cfg.git_days_enabled:
         return
@@ -474,8 +480,12 @@ def run_if_due(cfg: Config, now: datetime | None = None, *,
         new_remote_reader = (wm.get("partial_pending") is True and bool(cfg.git_days_remotes)
                              and not deferred
                              and wm.get("remote_scan_version") != _REMOTE_SCAN_VERSION)
+        # last_partial is only the last attempt when that one ended partial, not when it failed
+        long_partial = (wm.get("last_partial") == wm.get("last_attempt")
+                        and _older(wm.get("partial_since"), now, LONG_PARTIAL))
+        retry = DUE_AFTER if long_partial else RETRY_AFTER
         if not ((wm.get('partial_pending') is True or _older(wm.get("last_ok"), now, DUE_AFTER))
-                and (new_remote_reader or _older(wm.get("last_attempt"), now, RETRY_AFTER))):
+                and (new_remote_reader or _older(wm.get("last_attempt"), now, retry))):
             return
         wm["last_attempt"] = now.isoformat()
         if cfg.git_days_remotes and not deferred:

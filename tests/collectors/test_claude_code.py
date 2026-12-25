@@ -6,10 +6,14 @@ Locks the rule: Claude Code captures all four token classes (the "undercount" tr
 from __future__ import annotations
 
 import contextlib
+import glob
 import io
 import json
+import os
 import tempfile
 from pathlib import Path
+
+import pytest
 
 from agent_usage_tracker.collectors import claude_code
 from agent_usage_tracker.config import Config
@@ -40,6 +44,33 @@ def test_claude_code() -> None:
         assert e.total_tokens == 1802, e.total_tokens          # all four, not just input
         assert e.model == "claude-opus-4-8" and e.provider == "anthropic"
         assert e.project == "myproj"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="needs symlinks and POSIX folder permissions")
+def test_log_listing_matches_glob_and_ends_on_a_link_loop(tmp_path) -> None:
+    root, outside = tmp_path / "projects", tmp_path / "outside"
+    for name in ("top.jsonl", "p/a.jsonl", "p/s/subagents/b.jsonl", "p/note.txt", "p/.hidden.jsonl",
+                 "p/.hidden/c.jsonl", "named.jsonl/d.jsonl", "locked/e.jsonl"):
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        (root / name).touch()
+    (outside / "deep").mkdir(parents=True)
+    (outside / "deep/f.jsonl").touch()
+    (root / "linked").symlink_to(outside)
+    (root / "p/file.jsonl").symlink_to(outside / "deep/f.jsonl")
+    (root / "p/broken.jsonl").symlink_to(outside / "gone")
+    (root / "p/itself").symlink_to("itself")
+    (root / "locked").chmod(0)
+    try:
+        found = claude_code._log_files(root)
+        assert found == glob.glob(str(root / "**" / "*.jsonl"), recursive=True)
+        assert str(root / "linked/deep/f.jsonl") in found
+
+        (root / "p/loop").symlink_to(root)
+        (outside / "loop").symlink_to(outside)
+        assert sorted(claude_code._log_files(root)) == sorted(found)
+    finally:
+        (root / "locked").chmod(0o700)
+    assert claude_code._log_files(root / "missing") == []
 
 
 def test_duplicate_session_paths_counted_once() -> None:

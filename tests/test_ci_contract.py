@@ -108,6 +108,45 @@ def test_local_preflight_keeps_the_speedups_that_hold_it_under_a_minute():
     assert 'export TMPDIR="$scratch/t"' in LOCAL_CI, "tests' temp files belong in that scratch"
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="the local preflight runs on macOS and Linux")
+@pytest.mark.parametrize("killed", [False, True], ids=["finished", "killed"])
+def test_second_local_check_waits_until_the_first_is_gone(tmp_path, killed):
+    functions, _ = LOCAL_CI.split("\ncase ${1:-} in")
+    # The real lock may be held by the preflight that runs this test.
+    assert "/tmp/aut-preflight." in functions
+    script = functions.replace("/tmp/aut-preflight.", f"{tmp_path}/lock.") + """
+        name=$1 log=$2
+        monotonic_seconds() { echo "$name clock" >>"$log"; echo 0; }
+        check() { echo "$name check" >>"$log"; echo started; read -r _ || true; }
+        check_with_budget
+    """
+    log = tmp_path / "log"
+
+    def start(name: str, stdin: int) -> subprocess.Popen[str]:
+        return subprocess.Popen(
+            ["bash", "-c", script, str(ROOT / "scripts" / "local-ci.sh"), name, str(log)],
+            stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+    with start("first", subprocess.PIPE) as first:
+        assert first.stdin and first.stdout
+        first.stdout.readline()
+        with start("second", subprocess.DEVNULL) as second:
+            assert second.stderr
+            message = second.stderr.readline()
+            try:
+                if killed:      # only the shell: its check still runs and must not keep the lock
+                    first.kill()
+                else:
+                    first.stdin.close()
+                output, _ = second.communicate(timeout=30)
+            finally:
+                first.stdin.close()
+    assert message.startswith("Waiting for another local check")
+    assert "Local preflight passed" in output
+    first_run = ["first clock", "first check"] + ([] if killed else ["first clock"])
+    assert log.read_text().splitlines() == [*first_run, "second clock", "second check", "second clock"]
+
+
 def test_a_commit_in_a_test_repo_starts_no_background_maintenance(tmp_path):
     subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
     done = subprocess.run(["git", "-C", str(tmp_path), "-c", "user.name=t", "-c", "user.email=t@example.com",

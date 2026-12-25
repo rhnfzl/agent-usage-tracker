@@ -74,16 +74,27 @@ def test_run_batches_watermark_dry_run_and_heartbeat(tmp_path, sink):
         sent = [e for batch in sink.rows for e in batch]
         assert all(e.machine == "test" and e.kind == "label" for e in sent)
         wm = json.loads((tmp_path / "state.json").read_text())["collectors"]["label"]
-        assert wm["steer_intent"] == steers[-1]["ts"].isoformat()
+        assert wm["steer_intent"] == (steers[-1]["ts"] + timedelta(microseconds=1)).isoformat()
         assert sink.scans[-1]["collector"] == "label" and sink.scans[-1]["events"] == 5
         assert sink.scans[-1]["status"] == "ok"
 
-        # the next night: only the boundary unit again, with the same id (a no-op at the sink)
+        # the next night has no new steer: nothing is scored or sent again
         sink.rows.clear()
+        scored = []
+        b.distribution = lambda req: scored.append(req)
+        rep = run.run_label(cfg, ["steer_intent"], src=FakeSource(cfg, steers),
+                            backend_for=lambda t, c: b, now=NOW)
+        assert rep["steer_intent"]["rows"] == 0 and scored == [] and sink.rows == []
+        assert json.loads((tmp_path / "state.json").read_text())["collectors"]["label"] == wm
+
+        # a steer one microsecond later is new
+        del b.distribution
+        _claude_log(tmp_path, "s1", [*recs, ("u5", "step 5")])
+        steers.append(_steer("u5", "s1", steers[-1]["ts"] + timedelta(microseconds=1)))
         run.run_label(cfg, ["steer_intent"], src=FakeSource(cfg, steers),
                       backend_for=lambda t, c: b, now=NOW)
-        again = [e for batch in sink.rows for e in batch]
-        assert [e.event_id for e in again] == [sent[-1].event_id]
+        assert [e.attrs["unit_id"] for batch in sink.rows for e in batch] == \
+            [steers[-1]["event_id"]]
 
 
 def test_time_budget_and_error_heartbeat(tmp_path, sink):
