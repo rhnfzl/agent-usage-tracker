@@ -47,9 +47,9 @@ Homepage = "https://github.com/rhnfzl/agent-usage-tracker"
 Issues = "https://github.com/rhnfzl/agent-usage-tracker/issues"
 
 [project.scripts]
-aut = "agent_usage_tracker.cli:main"
+aut = "agent_usage_tracker.entry:main"
 # The package name too, so `uvx agent-usage-tracker` runs without --from.
-agent-usage-tracker = "agent_usage_tracker.cli:main"
+agent-usage-tracker = "agent_usage_tracker.entry:main"
 
 [build-system]
 requires = ["hatchling"]
