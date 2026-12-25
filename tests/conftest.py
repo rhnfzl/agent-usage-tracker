@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import os
 import socket
 import sys
 import threading
@@ -15,6 +16,10 @@ def pytest_configure():
             "Run the pytest console script (for example, `uv run pytest`). "
             "`python -m pytest` changes the import path and can hide collection failures."
         )
+    # git commit starts a maintenance process that can still hold its lock file while a fixture
+    # copies the repo.
+    os.environ.update(GIT_CONFIG_COUNT="2", GIT_CONFIG_KEY_0="maintenance.auto", GIT_CONFIG_VALUE_0="false",
+                      GIT_CONFIG_KEY_1="gc.auto", GIT_CONFIG_VALUE_1="0")
 
 
 @pytest.fixture(autouse=True)
