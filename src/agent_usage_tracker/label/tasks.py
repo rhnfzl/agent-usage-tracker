@@ -280,7 +280,8 @@ class Source:
                 else:
                     values = context.pi_context(self.cfg.home, sessions, want, until, paths=paths)
             except (OSError, CollectorUnavailable) as exc:
-                raise SourceUnavailable(f"{agent}: local context unavailable") from exc
+                cause = type(exc.__cause__ or exc).__name__
+                raise SourceUnavailable(f"{agent}: local context unavailable ({cause})") from exc
             out.update(values)
         self._context_key, self._context_cache = key, out
         return out
