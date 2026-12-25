@@ -106,3 +106,11 @@ def test_local_preflight_keeps_the_speedups_that_hold_it_under_a_minute():
     assert "aut.noindex" in LOCAL_CI, "scratch must stay where Spotlight does not index it"
     assert "xcrun --find git" in LOCAL_CI, "the real git must come before the /usr/bin/git shim"
     assert 'export TMPDIR="$scratch/t"' in LOCAL_CI, "tests' temp files belong in that scratch"
+
+
+def test_a_commit_in_a_test_repo_starts_no_background_maintenance(tmp_path):
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    done = subprocess.run(["git", "-C", str(tmp_path), "-c", "user.name=t", "-c", "user.email=t@example.com",
+                           "commit", "-q", "--allow-empty", "-m", "c"],
+                          env=os.environ | {"GIT_TRACE": "1"}, capture_output=True, text=True, check=True)
+    assert "commit" in done.stderr and "maintenance" not in done.stderr
