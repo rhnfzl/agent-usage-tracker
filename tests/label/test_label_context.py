@@ -366,8 +366,7 @@ def test_codex_distinct_and_repeated_metadata_matches_collector_ids(tmp_path):
     keys = tasks.Source(_cfg(tmp_path)).keys
     cur = codex._fresh_state(path.stat())
     from collections import Counter
-    records = codex.parsed_records(path.read_bytes().splitlines(), 0, cur, Counter())
-    events = codex._chunk_rows(str(path), records, cur, keys, Counter())
+    events = codex._chunk_rows(str(path), path.read_bytes().splitlines(), 0, cur, keys, Counter())
     steers = [e for e in events if getattr(e, "kind", None) == "steer"]
     assert len(steers) == 2 and {e.session_id for e in steers} == {"thread"}
     got = context.codex_context(tmp_path, {"thread"}, {e.event_id for e in steers}, UNTIL, keys)
@@ -425,9 +424,8 @@ def test_codex_old_to_new_format_preserves_collected_ordinals(tmp_path, incremen
     chunks = [rows[:2], rows[2:]] if incremental else [rows]
     events = []
     for offset, chunk in enumerate(chunks):
-        parsed = codex.parsed_records([json.dumps(o).encode() for o in chunk], offset,
-                                      cur, Counter())
-        events += codex._chunk_rows(str(path), parsed, cur, keys, Counter())
+        lines = [json.dumps(o).encode() for o in chunk]
+        events += codex._chunk_rows(str(path), lines, offset, cur, keys, Counter())
     steers = [e for e in events if getattr(e, "kind", None) == "steer"]
     assert len(steers) == (2 if incremental else 1)
     got = context.codex_context(tmp_path, {"transition"}, {e.event_id for e in steers}, UNTIL, keys)
@@ -468,8 +466,7 @@ def test_codex_paired_old_and_modern_representation_does_not_shift_later_ids(tmp
     write_log(path, rows)
     keys = tasks.Source(_cfg(tmp_path)).keys
     cur = codex._fresh_state(path.stat())
-    parsed = codex.parsed_records(path.read_bytes().splitlines(), 0, cur, Counter())
-    events = codex._chunk_rows(str(path), parsed, cur, keys, Counter())
+    events = codex._chunk_rows(str(path), path.read_bytes().splitlines(), 0, cur, keys, Counter())
     steers = [e for e in events if getattr(e, "kind", None) == "steer"]
     got = context.codex_context(tmp_path, {"paired"}, {e.event_id for e in steers}, UNTIL, keys)
     assert len(got) == 2

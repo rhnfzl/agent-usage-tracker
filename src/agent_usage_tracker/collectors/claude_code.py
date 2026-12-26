@@ -486,7 +486,7 @@ def _old_loop_before(path: str, off: int) -> bool:
     return False
 
 
-def _chunk_rows(path: str, base: Path, lines: list[bytes], from_start: bool, cur: FileState,
+def _chunk_rows(path: str, base: Path, lines: Iterable[bytes], from_start: bool, cur: FileState,
                 keys: RepoKeys, skipped: Counter[str]) -> list[Row]:
     """All rows of one file's new lines, read from byte 0 or not; updates `cur`, the private copy
     of its watermark entry."""
@@ -560,7 +560,7 @@ def collect(cfg: Config, wm: dict[str, Any]) -> Iterator[Batch]:
     _upgrade_state(wm)
     keys = RepoKeys(cfg.repo_key_salt)   # cwd -> repo_key cached once per collect() pass
 
-    def chunk_rows(path: str, cur: FileState, off: int, lines: list[bytes],
+    def chunk_rows(path: str, cur: FileState, off: int, lines: Iterable[bytes],
                    skipped: Counter[str]) -> list[Row]:
         if "old_loop_seen" not in cur:
             cur["old_loop_seen"] = _old_loop_before(path, off)
