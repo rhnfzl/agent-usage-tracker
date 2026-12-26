@@ -249,6 +249,7 @@ def test_records_are_kept_only_inside_a_reading_once_block(tmp_path):
         assert store.get("cases", case) is store.get("cases", case)
         added = store.put("cases", {"n": 2})
         assert added in store.keys("cases") and store.get("cases", added) == {"n": 2}
+        assert store.get("sessions", session) == {"agent": "codex"}
         for kind, key in (("cases", case), ("sessions", session)):
             store.path(kind, key).write_text("{}")
         assert store.get("cases", case) == {"n": 1}
