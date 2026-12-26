@@ -1102,6 +1102,29 @@ def test_moved_deleted_and_damaged_clones_match_a_full_scan(world, scans):
     assert scans.logs() == 0 and len(scans.kept) == 1
 
 
+def test_the_last_level_is_looked_up_not_listed(world, monkeypatch):
+    last = world / "projects" / "1" / "2" / "3" / "4" / "5"
+    _repo(last / "clone", [(ME, "2026-11-05T10:00:00+00:00")])
+    _repo(last / "clone" / "too-deep", [(ME, "2026-11-05T11:00:00+00:00")])
+    (last / "plain").mkdir()
+    blocked = [last / "no-list", last / "no-enter", last / "neither"] if _posix_unreadable_ok() else []
+    for folder, mode in zip(blocked, (0o300, 0o400, 0)):
+        folder.mkdir()
+        folder.chmod(mode)
+    listed, real = [], os.scandir
+    monkeypatch.setattr(os, "scandir", lambda path: listed.append(Path(path).name) or real(path))
+    try:
+        found = git_days.scan_all(_cfg(world), TZ)
+    finally:
+        for folder in blocked:
+            folder.chmod(0o755)
+    assert found.stores == 3 and found.failed == (2 if blocked else 0)      # 0o400 lists: empty
+    assert git_days.day_counts(found.commits, date(2026, 11, 5), date(2026, 11, 5)) == \
+        {date(2026, 11, 5): 1}
+    assert "clone" in listed and "too-deep" not in listed
+    assert ("plain" in listed) is (sys.platform == "win32")
+
+
 def _run(cfg: Config, monkeypatch, *, days: int = 0, **kw) -> dict:
     with _fake_psycopg(_stored_rows(monkeypatch, {})):
         return git_days.run(cfg, **{"dry_run": False, "now": NOW + timedelta(days=days), "tz": TZ, **kw})

@@ -157,6 +157,18 @@ def _read_store(dirpath: str, cfg: Config, tz: tzinfo, found: Found, seen: set[s
                     {memory.key("commit/" + sha): day.isoformat() for sha, day in commits.items()})
 
 
+def _no_git(path: str) -> bool:
+    """Whether a folder of the last level can be left out: it holds no .git. Over half of all folders
+    are there, and one lookup is much cheaper than a listing. False when a listing could still fail."""
+    try:
+        os.lstat(os.path.join(path, ".git"))
+        return False
+    except FileNotFoundError:       # os.access says nothing about a Windows folder's ACL
+        return os.name != "nt" and os.access(path, os.R_OK)
+    except OSError:
+        return False
+
+
 def _scan_local(cfg: Config, tz: tzinfo, found: Found) -> None:
     seen: set[str] = set()
 
@@ -176,7 +188,8 @@ def _scan_local(cfg: Config, tz: tzinfo, found: Found) -> None:
                 _read_store(dirpath, cfg, tz, found, seen)
             dirnames[:] = [] if depth >= _MAX_DEPTH else \
                 [n for n in dirnames if n not in (*_PRUNE, ".git") and
-                 os.path.join(dirpath, n) not in cfg.git_days_exclude_dirs]
+                 os.path.join(dirpath, n) not in cfg.git_days_exclude_dirs and
+                 not (depth == _MAX_DEPTH - 1 and _no_git(os.path.join(dirpath, n)))]
 
 
 _DIR = "\0"     # stands for the folder in a git argv; no real argument holds a NUL
