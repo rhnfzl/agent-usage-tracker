@@ -90,6 +90,34 @@ def test_threaded_headers_equal_one_by_one(tmp_path):
         (agent, path): improve_store._source_session(path, agent, 1 << 24) for agent, path in sources}
 
 
+def test_eight_headers_are_read_at_the_same_time(tmp_path, monkeypatch):
+    together = threading.Barrier(8)
+
+    def read(path, agent, budget):
+        together.wait(30)       # raises unless eight reads are open at once
+        return path.name
+
+    monkeypatch.setattr(improve_store, '_source_session', read)
+    sources = [('codex', tmp_path / str(i)) for i in range(16)]
+    assert improve_store._source_sessions(sources, 1) == {source: source[1].name for source in sources}
+
+
+@pytest.mark.parametrize('allowed', [0, 2])
+def test_headers_are_read_when_the_system_refuses_threads(tmp_path, monkeypatch, allowed):
+    started, start = [], improve_store.start_new_thread
+
+    def limited(function, args):
+        if len(started) == allowed:
+            raise RuntimeError("can't start new thread")
+        started.append(start(function, args))
+
+    monkeypatch.setattr(improve_store, 'start_new_thread', limited)
+    sources = [('codex', path) for path in _logs(tmp_path, 20)]
+    assert improve_store._source_sessions(sources, 1 << 24) == {
+        source: f'native{i}' for i, source in enumerate(sources)}
+    assert len(started) == allowed
+
+
 def _wait_for_threads_to_end(before):
     end = time.monotonic() + 10
     while _count() > before:

@@ -158,8 +158,13 @@ def _source_sessions(sources: list[tuple[str, Path]],
     # No thread pool: a Ctrl-C or the audit's deadline that lands in its Python-level locks can
     # leave one locked, and the exit then hangs. These calls are C, and nothing waits for the threads.
     try:
-        for _ in sources[:_HEADER_THREADS]:
-            start_new_thread(read, ())
+        for started in range(min(_HEADER_THREADS, len(sources))):
+            try:
+                start_new_thread(read, ())
+            except RuntimeError:        # the system allows no more threads
+                if not started:
+                    return {source: _source_session(source[1], source[0], budget) for source in sources}
+                break
         waiting = len(sources)
         while waiting:
             try:
