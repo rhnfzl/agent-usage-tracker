@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import json
 import math
-import os
 import sys
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone, tzinfo
@@ -20,6 +19,7 @@ from typing import Any, Callable, Iterable, Iterator, Protocol, runtime_checkabl
 
 from ..config import config_path, record_zone_ok
 from ..event import ActivityEvent, make_event_id
+from ..state import data_dir as data_dir
 
 PROMPT_VER = 2               # bump when render_prompt() or the chat prompt changes; task_ver covers candidates/definitions
 LETTERS = "ABCDEFGHIJ"
@@ -37,12 +37,6 @@ def local_days(since: datetime, until: datetime, tz: tzinfo) -> Iterator[date]:
     while d < end:
         yield d
         d += timedelta(days=1)
-
-
-def data_dir() -> Path:
-    """Where label data that never leaves this machine lives (gold and silver under eval/)."""
-    base = os.environ.get("XDG_DATA_HOME", str(Path.home() / ".local" / "share"))
-    return Path(base) / "aut"
 
 
 def choice_path() -> Path:

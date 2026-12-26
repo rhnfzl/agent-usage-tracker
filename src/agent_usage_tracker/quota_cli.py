@@ -10,7 +10,7 @@ import re
 import sqlite3
 import sys
 
-from .config import AutError, ledger_zone, load_config
+from .errors import AutError
 from .observations import default_store_path, timestamp
 from .operational_status import (check_delivery_notices, check_quota_notices, delivery_evidence,
                                  mute_quota, read_delivery_notices, read_quota_notices,
@@ -52,6 +52,11 @@ def _parse_quiet(text: str) -> tuple[time, time]:
     if begin == end:
         raise argparse.ArgumentTypeError("quiet hours need distinct start and end")
     return begin, end
+
+
+def _ledger_time(now: datetime) -> datetime:
+    from .config import ledger_zone, load_config    # only quiet hours need the config
+    return now.astimezone(ledger_zone(load_config()))
 
 
 def _show(value: object) -> None:
@@ -119,7 +124,7 @@ def run(args: argparse.Namespace) -> None:
             _show({"muted_until": mute_quota(window, path=args.notices, now=now)})
         elif args.notify:
             if args.quiet_hours:
-                now = now.astimezone(ledger_zone(load_config()))
+                now = _ledger_time(now)
             _show(check_quota_notices(windows, path=args.notices, now=now,
                                      quiet_hours=args.quiet_hours))
         elif args.quiet_hours:
@@ -137,7 +142,7 @@ def run_delivery_notices(args: argparse.Namespace) -> None:
         elif args.notify:
             now = datetime.now(timezone.utc)
             if args.quiet_hours:
-                now = now.astimezone(ledger_zone(load_config()))
+                now = _ledger_time(now)
             _show(check_delivery_notices(now=now, quiet_hours=args.quiet_hours))
         elif args.quiet_hours:
             raise ValueError("quiet hours apply only to delivery-notices check --notify")
@@ -145,3 +150,6 @@ def run_delivery_notices(args: argparse.Namespace) -> None:
             _show(delivery_evidence())
     except (ValueError, OSError) as exc:
         raise AutError(f"delivery-notices: {exc}") from exc
+
+
+COMMANDS = {"quota": run, "statusline": run_statusline, "delivery-notices": run_delivery_notices}

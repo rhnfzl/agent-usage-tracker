@@ -10,10 +10,9 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from ..config import AutError
-from ..entry import HOOK_LIMIT
-from ..label.core import data_dir
-from .advice_setup import CLIENTS
+from ..entry import CLIENTS, HOOK_LIMIT
+from ..errors import AutError
+from ..state import data_dir
 
 
 def advice_root() -> Path:

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import re
@@ -20,17 +19,10 @@ from ..config import AutError
 from ..event import CollectorUnavailable
 from ..git_safe import git_argv, git_env
 from ..state import _locked, atomic_write_text
+from .digests import canonical, digest
 from .evidence import BYTE_LIMIT, read_session
 from . import cursor_evidence, t3
 from .turn_revisions import RECORD_KIND, lookup as lookup_turn_revision
-
-
-def canonical(value: Any) -> str:
-    return json.dumps(value, sort_keys=True, ensure_ascii=False, allow_nan=False)
-
-
-def digest(value: Any) -> str:
-    return hashlib.sha256(canonical(value).encode()).hexdigest()
 
 
 class Store:

@@ -11,10 +11,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from ..config import AutError
 from ..entry import HOOK_LIMIT
+from ..errors import AutError
 from .advice import WORKFLOW, committed_ci, pytest_command, recommend, test_outcome, tool_output
-from .store import digest
+from .digests import digest
 
 HOOK = "PostToolBatch"
 _DB_NAME = "session_advice.sqlite3"
