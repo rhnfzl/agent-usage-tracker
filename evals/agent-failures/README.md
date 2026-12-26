@@ -43,7 +43,7 @@ Cases with `held_out = true` are the exam: do not read their results while you t
 ## Know the limits
 
 - A run cannot reach the network from the shell, and other sessions, schedules and web tools are off.
-- The snapshot has your rules, output style and plugin skills. It does not have your hooks, MCP servers, memory or
-  personal skills. Long sessions, where many real mistakes happen, are not repeated either.
+- The snapshot has your rules, output style, plugin skills and the text of your personal skills. It does not have your
+  hooks, MCP servers, memory or skill scripts. Long sessions, where many real mistakes happen, are not repeated either.
 - The judge model agrees only weakly with real complaints about unclear answers. Trust the word counts and the
   code-word checks more than the judge questions.

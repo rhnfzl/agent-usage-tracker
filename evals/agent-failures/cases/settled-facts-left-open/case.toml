@@ -1,0 +1,5 @@
+failure = "Marks facts as 'to confirm' that the repository already answers"
+seen = "left_part_undone_silently"
+prompt = """
+fill in docs/release.md for the next release, I want to send it to ops
+"""

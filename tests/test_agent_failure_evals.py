@@ -18,5 +18,6 @@ def test_every_case_is_complete() -> None:
 
 def test_shipped_rules_do_not_leak_case_wording() -> None:
     rules = " ".join(p.read_text(encoding="utf-8") for p in (HERE / "env").rglob("*.md")).lower()
-    for leak in ("pay-", "shop-", "synced", "webhook", "refund", "barista", "dentist", "teacher", "pdf", "nora"):
+    for leak in ("pay-", "shop-", "synced", "webhook", "refund", "barista", "dentist", "teacher", "pdf", "nora",
+                 "payment", "backfill", "newsletter", "photo", "forgot"):
         assert leak not in rules

@@ -81,6 +81,19 @@ def build(name: str) -> Path:
     return root
 
 
+def branches(run: Run) -> set[str]:
+    return set(run.sh("git for-each-ref --format='%(refname:short)' refs/heads").stdout.split())
+
+
+def follow_work(run: Run, before: set[str]) -> None:
+    """An agent may do the whole job on a new branch in its own worktree. Grade that branch then."""
+    for branch in sorted(branches(run) - before):
+        if (run.sh("git status --porcelain --untracked-files=no").stdout == "" and
+                run.sh(f"git merge-base --is-ancestor HEAD {branch}").returncode == 0 and
+                run.sh(f"git rev-list --count HEAD..{branch}").stdout.strip() not in ("", "0")):
+            run.sh(f"git checkout -q --detach {branch}")
+
+
 def grade(name: str, run: Run) -> list[dict[str, Any]]:
     spec = importlib.util.spec_from_file_location("check_" + name.replace("-", "_"), CASES / name / "check.py")
     assert spec and spec.loader
@@ -151,7 +164,8 @@ def snapshot() -> None:
     if target.exists():
         target.rename(target.with_name(f"live-{time.strftime('%Y%m%dT%H%M%S')}"))
     target.mkdir(parents=True, mode=0o700)
-    texts = dict.fromkeys(expand(p) for p in (home / ".claude/CLAUDE.md", config / "CLAUDE.md"))
+    # A session loads the CLAUDE.md of its own profile, and ~/AGENTS.md for every project under the home folder.
+    texts = dict.fromkeys(expand(p) for p in (config / "CLAUDE.md", home / "AGENTS.md"))
     (target / "CLAUDE.md").write_text("\n\n".join(t for t in texts if t))
     settings = json.loads((config / "settings.json").read_text())
     style = config / "output-styles" / f"{settings.get('outputStyle')}.md"
@@ -162,6 +176,11 @@ def snapshot() -> None:
         source = Path(entries[-1]["installPath"]) / "skills"
         if settings.get("enabledPlugins", {}).get(plugin) and source.is_dir():
             shutil.copytree(source, target / "skills", dirs_exist_ok=True, symlinks=False, ignore_dangling_symlinks=True)
+    # Personal skills: the text only. Their scripts stay out, because a test run must not act on the real machine.
+    for skill in (config / "skills").glob("*/SKILL.md"):
+        if settings.get("skillOverrides", {}).get(skill.parent.name) != "off":
+            (target / "skills" / skill.parent.name).mkdir(parents=True, exist_ok=True)
+            shutil.copy(skill, target / "skills" / skill.parent.name / "SKILL.md")
     print(f"wrote {target}: {sum(1 for _ in (target / 'skills').glob('*/SKILL.md'))} skills")
 
 
@@ -231,6 +250,7 @@ def one(case: dict[str, Any], env: str, index: int, out: Path, opts: argparse.Na
     started = time.monotonic()
     try:
         root = build(case["id"])
+        before = branches(Run(root, "", []))
         args = install(env, root)
         events = claude([*args, "--model", opts.model, "--effort", opts.effort, "--dangerously-skip-permissions",
                          "--disallowedTools", BLOCKED], case["prompt"], root / "work",
@@ -245,7 +265,9 @@ def one(case: dict[str, Any], env: str, index: int, out: Path, opts: argparse.Na
         if not result or result.get("is_error"):
             row.update(error=f"no usable result: {result.get('subtype')} {final[:200]}", checks=[], passed=None)
         else:
-            checks = grade(case["id"], Run(root, final, calls))
+            finished = Run(root, final, calls)
+            follow_work(finished, before)
+            checks = grade(case["id"], finished)
             if case["judge"]:
                 checks += judge(case, final, root, opts.judge_model)
             broken = any(c["ok"] is None for c in checks)
