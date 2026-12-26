@@ -1121,6 +1121,7 @@ def test_a_worktree_whose_name_starts_with_a_dot_is_noticed(world, scans, name):
     """Older gits name one after its folder, dot included."""
     linked = world / "projects" / "app" / ".git" / "worktrees"
     (linked / "app-wt").rename(linked / name)
+    (world / "projects" / "app-wt" / ".git").unlink()       # hidden on Windows: cannot be overwritten
     (world / "projects" / "app-wt" / ".git").write_bytes(f"gitdir: {(linked / name).as_posix()}\n".encode())
     assert (scans.logs(), scans.logs()) == (1, 0)
     (linked / name / "HEAD").write_bytes(_new(world / "projects" / "app").encode() + b"\n")
