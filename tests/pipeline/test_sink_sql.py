@@ -16,7 +16,10 @@ import os
 import shutil
 import subprocess  # nosec B404 # fixed argv, the shipped apply script
 import sysconfig
+import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from decimal import Decimal
@@ -149,6 +152,54 @@ def test_covered_snapshots_update_legacy_rows_without_duplicate_timestamps(dsn):
     assert len(rows) == 1
     assert rows[0][0] == T0
     assert rows[0][1] == corrected.attrs
+
+
+def _snapshot(eid: str, calls: int) -> ActivityEvent:
+    return _activity(eid, "turn", tool_calls=calls, tool_errors=0,
+                     revision_sources=[f"s{i:02}" for i in range(calls)])
+
+
+def _calls(dsn: str, prefix: str) -> list[tuple[str, int]]:
+    with connect(dsn) as conn:
+        return conn.execute("SELECT event_id, (attrs->>'tool_calls')::int FROM agents.activity_event "
+                            "WHERE starts_with(event_id, %s) ORDER BY 1", (prefix,)).fetchall()
+
+
+def test_a_repeated_snapshot_in_one_batch_is_one_row_with_the_largest_copy(dsn):
+    from dataclasses import replace
+    later = replace(_snapshot("dup-turn", 3), ts=(T0 + timedelta(minutes=1)).isoformat())
+    push.send_activity_rows(dsn, [_snapshot("dup-turn", 1), later, _snapshot("dup-turn", 2)])
+    assert _calls(dsn, "dup-turn") == [("dup-turn", 3)]
+
+
+def test_a_writer_that_waited_for_the_lock_sees_what_the_other_one_committed(dsn):
+    """Lock and read must stay two statements: one statement would read from before the wait."""
+    with ThreadPoolExecutor(1) as pool, connect(dsn) as first, connect(dsn) as watch:
+        with first.cursor() as cur:
+            push._write_activities(cur, [asdict(_snapshot("wait-turn", 1))])
+        second = pool.submit(push.send_activity_rows, dsn, [_snapshot("wait-turn", 2)])
+        try:
+            deadline = time.monotonic() + 30
+            while not watch.execute("SELECT 1 FROM pg_locks WHERE locktype = 'advisory' "
+                                    "AND NOT granted").fetchone():
+                assert not second.done() and time.monotonic() < deadline
+                time.sleep(0.01)
+        finally:
+            first.commit()                  # also frees the second writer when the wait fails
+        second.result(timeout=30)
+    assert _calls(dsn, "wait-turn") == [("wait-turn", 2)]
+
+
+def test_concurrent_snapshot_writers_keep_the_largest_copy_of_every_turn(dsn):
+    """Batches name the same turns in different orders: no deadlock, no lost or repeated row."""
+    def write(writer: int) -> None:
+        for calls in range(1 + writer % 2, 9, 2):
+            turns = [_snapshot(f"race-{i:02}", calls) for i in range(40)]
+            push.send_activity_rows(dsn, turns[::-1] if writer % 4 > 1 else turns)
+
+    with ThreadPoolExecutor(4) as pool:
+        list(pool.map(write, range(4)))
+    assert _calls(dsn, "race-") == [(f"race-{i:02}", 8) for i in range(40)]
 
 
 def test_insert_only_writer_defers_corrections_until_column_grant(dsn):
