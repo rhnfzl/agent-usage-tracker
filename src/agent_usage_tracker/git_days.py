@@ -213,7 +213,9 @@ exit 0
 
 def _ssh_argv(host: str) -> list[str]:
     return ["ssh", "-o", "BatchMode=yes", "-o", "ClearAllForwardings=yes",
-            "-o", f"ConnectTimeout={SSH_CONNECT_S}", host,
+            "-o", f"ConnectTimeout={SSH_CONNECT_S}",
+            # ssh itself never notices a link that goes silent after connecting; end it in about 75 s
+            "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4", host,
             "sh", "-s"]
 
 

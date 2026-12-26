@@ -254,6 +254,8 @@ def test_remote_is_read_over_batch_ssh_and_a_failed_host_blocks_the_write(world,
     assert argv[:2] == ["ssh", "-o"] and "BatchMode=yes" in argv \
         and any(a.startswith("ConnectTimeout=") for a in argv) and argv[-2:] == ["sh", "-s"]
     assert "ClearAllForwardings=yes" in argv
+    options = argv[:argv.index("vm")]       # ssh reads options only before the host
+    assert "ServerAliveInterval=15" in options and "ServerAliveCountMax=4" in options
     assert '"$HOME"/' in kw["input"] and "core.fsmonitor=" in kw["input"]
     assert (found.stores, found.failed) == (2, 1)
     assert git_days.day_counts(found.commits, date(2026, 11, 5), date(2026, 11, 5)) == \

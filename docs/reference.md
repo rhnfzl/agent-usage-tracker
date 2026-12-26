@@ -407,6 +407,17 @@ are tried in order with a 5 s connect timeout, and `scan.log` names the route th
 before running `aut outcomes`, `aut inspect` or another `pg_dsn` command by hand, open it
 yourself (`ssh -f -N -L <spec> <host>`).
 
+**A link that goes silent.** When the network drops without closing the connection, the wrapper's
+tunnel and each `aut git-days` remote end after about 75 s, and a direct `pg_dsn` connection that
+waits for a reply after about 60 s. The failed delivery or read is retried on a later run. These
+limits replace `ServerAliveInterval` and `ServerAliveCountMax` from `~/.ssh/config`. For Postgres,
+any `keepalives...` setting in the DSN turns the built-in ones off; one in a `pg_service.conf`
+file does not, and is replaced. A slow statement is not cut off while the server's machine still
+answers. A very slow upload through the tunnel can be: below about 2 kB/s, ssh's own check waits
+too long behind the data. Not covered: an ssh connection you already share
+through `ControlMaster`, and on Linux a direct connection that drops while rows are being sent
+(the system's own limit, often about 15 minutes, applies).
+
 **`transport.webhook_url is set but webhook_secret is missing`.** launchd and systemd do not
 see your shell's environment, so an `env:` value is empty there. Put the secret in
 `config.toml` (mode 600) or in the unit's environment. The same goes for every `env:` value,

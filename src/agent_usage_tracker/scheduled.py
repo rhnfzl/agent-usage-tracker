@@ -95,6 +95,8 @@ def _run(conf: Path, log: TextIO) -> int:
                     ["ssh", "-N", "-o", "ControlMaster=no", "-o", "ControlPath=none",
                      "-o", "ForkAfterAuthentication=no", "-o", "ExitOnForwardFailure=yes",
                      "-o", "BatchMode=yes", "-o", f"ConnectTimeout={wait}",
+                     # The sink sees only the local end, so ssh must notice a dead link (about 75 s).
+                     "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4",
                      "-L", spec, target], stdout=log, stderr=log)
                 deadline = time.monotonic() + wait + 2
                 while tunnel.poll() is None and time.monotonic() < deadline:
