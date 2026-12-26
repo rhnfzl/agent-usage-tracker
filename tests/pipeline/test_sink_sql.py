@@ -13,6 +13,7 @@ from __future__ import annotations
 import ipaddress
 import json
 import os
+import random
 import shutil
 import subprocess  # nosec B404 # fixed argv, the shipped apply script
 import sysconfig
@@ -1192,3 +1193,97 @@ def test_episode_watermark_waits_for_each_source_scan_finished_before_the_rebuil
                          (machine, rebuild_machine))
             conn.execute("DELETE FROM agents.event_session WHERE machine = %s", (machine,))
             conn.commit()
+
+
+def _follow_through(activity, shipped, commits):
+    """The rule, one commit at a time: the last episode shipped strictly before the commit, and more
+    than 30 days from it to the repo's first activity strictly after it."""
+    def quiet(repo, ts):
+        last = max((s for r, s in shipped if r == repo and s < ts), default=None)
+        return last is not None and min(a for r, a in activity if r == repo and a > last) \
+            > last + timedelta(days=30)
+    return sorted((ts, repo or "", quiet(repo, ts)) for repo, ts in commits)
+
+
+def _rows_read(plan: dict) -> int:
+    seen = sum(plan.get(k, 0) for k in ("Actual Rows", "Rows Removed by Filter",
+                                        "Rows Removed by Join Filter")) * plan["Actual Loops"]
+    return int(seen) + sum(map(_rows_read, plan.get("Plans", ())))
+
+
+def _check_follow_through(dsn, activity, shipped, extra=()):
+    """Compare the view with the rule. activity: (repo, day, kind); shipped: (repo, day); extra:
+    activity the view must leave out of the answer, as (repo, day, kind, session, sha)."""
+    def at(day):
+        return T0 + timedelta(days=day)
+    rows = [(r, d, k, "ft", f"{i:07x}") for i, (r, d, k) in enumerate(activity)] + list(extra)
+    with connect(dsn) as conn:
+        conn.execute("SET LOCAL timezone = 'UTC'")
+        for table in ("activity_event", "event_session", "episode", "commit_outcome"):
+            conn.execute(f"DELETE FROM agents.{table}")
+        with conn.cursor() as cur:
+            cur.executemany(
+                "INSERT INTO agents.activity_event (event_id, ts, machine, agent, kind, session_id, "
+                "attrs) VALUES (%s, %s, 't', 'claude_code', %s, %s, %s)",
+                [(f"ft{i}", at(d), k, session,
+                  json.dumps({"repo_key": r} | ({"sha": sha} if k == "commit" else {})))
+                 for i, (r, d, k, session, sha) in enumerate(rows)])
+            for repo, day in shipped:
+                episode_id = uuid.uuid4()
+                cur.execute("INSERT INTO agents.episode VALUES (%s, %s, %s, 1, 1, 1, 1, 0, "
+                            "'shipped', 'git', false)", (episode_id, at(day), at(day)))
+                cur.execute("INSERT INTO agents.episode_member VALUES (%s, 'ft', 'seed', %s)",
+                            (episode_id, [repo]))
+        conn.execute("INSERT INTO agents.event_session (event_id, machine, agent, session_id, "
+                     "run_origin) VALUES ('ft', 't', 'claude_code', 'ft-scripted', 'subagent')")
+        conn.execute("INSERT INTO agents.commit_outcome VALUES ('5bbbbbb', 'k', 'superseded', "
+                     "NULL, %s)", (T0,))
+        for table in ("activity_event", "episode", "episode_member"):
+            conn.execute(f"ANALYZE agents.{table}")
+        got = conn.execute("SELECT ts, coalesce(repo_key, ''), follow_through "
+                           "FROM agents.follow_through_commit").fetchall()
+        plan = conn.execute("EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) "
+                            "SELECT * FROM agents.follow_through_commit").fetchone()[0][0]["Plan"]
+        conn.rollback()
+    counted = [(r, at(d)) for r, d, _k, session, _sha in rows if r and session == "ft"]
+    assert sorted(got) == _follow_through(counted, [(r, at(d)) for r, d in shipped],
+                                          [(r, at(d)) for r, d, k in activity if k == "commit"])
+    return got, _rows_read(plan)
+
+
+def test_follow_through_counts_a_commit_only_after_more_than_30_quiet_days(dsn):
+    got, _ = _check_follow_through(
+        dsn,
+        [("quiet", -1, "commit"), ("quiet", 31, "commit"), ("quiet", 32, "commit"),
+         ("exactly-30", 30, "commit"),
+         ("busy", 1, "link"), ("busy", 40, "commit"),
+         ("active-as-it-shipped", 0, "link"), ("active-as-it-shipped", 31, "commit"),
+         ("commit-as-the-next-one-shipped", 40, "commit"),
+         ("shipped-again", 36, "commit"), ("two-episodes-at-once", 31, "commit"),
+         ("never-shipped", 50, "commit"), (None, 60, "commit"), ("", 61, "commit"),
+         ("scripted-between", 31, "commit"), ("superseded-between", 31, "commit")],
+        [("quiet", 0), ("exactly-30", 0), ("busy", 0), ("active-as-it-shipped", 0),
+         ("commit-as-the-next-one-shipped", 0), ("commit-as-the-next-one-shipped", 40),
+         ("shipped-again", 0), ("shipped-again", 35), ("two-episodes-at-once", 0),
+         ("two-episodes-at-once", 0), ("scripted-between", 0), ("superseded-between", 0),
+         ("no-activity-since", 0)],
+        [("quiet", 33, "commit", "ft", "0000001ABC"),              # the same commit, logged again
+         ("scripted-between", 1, "commit", "ft-scripted", "5aaaaaa"),
+         ("superseded-between", 1, "commit", "ft", "5bbbbbb")])    # gone from git, still activity
+    assert sorted((repo, (ts - T0).days) for ts, repo, follow in got if follow) == [
+        ("active-as-it-shipped", 31), ("commit-as-the-next-one-shipped", 40), ("quiet", 31),
+        ("quiet", 32), ("scripted-between", 31), ("two-episodes-at-once", 31)]
+
+
+def test_follow_through_reads_a_busy_repo_a_fixed_number_of_times(dsn):
+    rng = random.Random(7)
+    kinds = ("commit", "link", "pr")
+    # Whole days, so that activity and shipped episodes often fall on the same instant.
+    activity = [(f"r{r}", rng.randrange(400), rng.choice(kinds)) for r in range(40) for _ in range(8)]
+    shipped = [(f"r{r}", rng.randrange(400)) for r in range(40) for _ in range(4)]
+    activity += [("busy", rng.randrange(400), rng.choice(kinds)) for _ in range(1500)]
+    shipped += [("busy", rng.randrange(400)) for _ in range(300)]
+    got, read = _check_follow_through(dsn, activity, shipped)
+    assert {follow for *_, follow in got} == {True, False}
+    # A lookup per shipped episode or per commit reads far more than 100 times the input here.
+    assert read < 40 * (len(activity) + len(shipped))
