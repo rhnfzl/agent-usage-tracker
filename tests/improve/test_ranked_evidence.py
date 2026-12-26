@@ -345,8 +345,12 @@ def test_refusal_is_dropped_when_a_session_file_changes_and_other_errors_are_not
     original = path.read_bytes()
     path.write_bytes(b"{}\n")
     for mode in ("ranked", "auto"):
-        with pytest.raises(AutError, match="private record changed"):
+        with pytest.raises(AutError, match="private record changed") as damaged:
             reader.search("cache", mode=mode)
+        assert type(damaged.value) is AutError and reader._ranked._index is None
+    path.unlink()
+    with pytest.raises(AutError, match="private record is missing or invalid"):
+        reader.search("cache", mode="ranked")
     path.write_bytes(original)
     with pytest.raises(ranked_search.WordSearchUnavailable):
         reader.search("cache", mode="ranked")

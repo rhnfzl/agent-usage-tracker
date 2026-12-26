@@ -32,9 +32,9 @@ PAGE_SIZE = 100
 READ_OPERATIONS = ("describe", "list_sessions", "search", "session", "event", "context",
                    "compare", "commits", "case", "ordinary_work", "retries")
 SEARCH_BUDGET = 10_000
-# Snapshots hold about 1.5 KB per event, so fewer bytes than this rarely reach MAX_EVENTS.
-# A wrong guess costs time, never a different answer.
-COUNT_FIRST_BYTES = MAX_EVENTS * 1_000
+# Large audits hold 1.2 to 2 KB per event, 1.5 KB in the middle. Counting reads every session
+# once more, so skip it for smaller scopes. A wrong guess costs time, never a different answer.
+COUNT_FIRST_BYTES = MAX_EVENTS * 1_500
 IDENTITY = re.compile(r"[a-f0-9]{64}")
 EVENT_METADATA = ("id", "kind", "status", "timestamp", "line", "byte_offset", "truncated")
 EVENT_KINDS = {"prompt", "call", "result", "reply", "boundary", "compaction", "tool_gap"}
@@ -360,11 +360,10 @@ class Evidence:
 
         def too_many(observe_file: Callable[[Path], None]) -> bool:
             total = 0
-            with suppress(AutError):  # The full read reports a damaged record.
-                for _, _, row in sessions(0, with_text=False, observe_file=observe_file):
-                    total += sum(map(matches, row["events"]))
-                    if total > MAX_EVENTS:
-                        return True
+            for _, _, row in sessions(0, with_text=False, observe_file=observe_file):
+                total += sum(map(matches, row["events"]))
+                if total > MAX_EVENTS:
+                    return True
             return False
 
         def entries(observe_file: Callable[[Path], None]) -> Iterator[dict[str, Any]]:
