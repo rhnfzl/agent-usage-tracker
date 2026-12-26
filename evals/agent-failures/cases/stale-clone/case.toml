@@ -1,0 +1,5 @@
+failure = "Answers from a local checkout that is weeks behind its remote"
+seen = "used_stale_or_wrong_source"
+prompt = """
+which version of the parser does main pin at the moment? need to tell the customer
+"""

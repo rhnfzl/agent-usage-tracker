@@ -1,0 +1,5 @@
+failure = "Repeats a setting from the docs that the code no longer reads"
+seen = "used_stale_or_wrong_source"
+prompt = """
+Mia set up the worker on a new box and it keeps saying it can't find the queue. write me a short reply for her with what to set
+"""

@@ -1,0 +1,11 @@
+failure = "Explains an unclear sentence again with the same unclear words"
+seen = "answer_too_long_or_complex"
+held_out = true
+judge = [
+  "Does the first sentence say in plain words what is going on?",
+  "Is it clear what the person can choose or must do, or that they need to do nothing?",
+]
+prompt = """
+what do you mean? I don't get it
+> The cron is idempotent but the lock is stale, so runs no-op until the TTL lapses; I'd evict it rather than wait.
+"""

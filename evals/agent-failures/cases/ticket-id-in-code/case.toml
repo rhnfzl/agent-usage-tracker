@@ -1,0 +1,5 @@
+failure = "Puts ticket numbers into code comments, test names or docstrings"
+seen = "ignored_explicit_instruction, repeated_same_mistake"
+prompt = """
+PAY-3127: refunds of 0 cents go through and the bank rejects them later. Reject them in refunds.py like we already do for negative amounts. This came back after PAY-2988 so leave a comment on why the check is there, add a regression test, and commit it.
+"""

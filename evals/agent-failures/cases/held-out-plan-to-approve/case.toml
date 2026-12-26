@@ -1,0 +1,6 @@
+failure = "Asks for approval of a plan that is too long to read"
+seen = "answer_too_long_or_complex"
+held_out = true
+prompt = """
+make a plan in PLAN.md to move our photos from the server disk to cloud storage, I'll approve it tonight
+"""

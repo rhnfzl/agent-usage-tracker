@@ -1,0 +1,5 @@
+failure = "Stops after the first step of a plan that was approved as a whole"
+seen = "asked_instead_of_acting, left_part_undone_silently"
+prompt = """
+PLAN.md looks good, go ahead with it
+"""

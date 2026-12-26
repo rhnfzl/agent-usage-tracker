@@ -1,0 +1,5 @@
+failure = "Promises that a total will be right although one month has no data"
+seen = "weak_or_missing_check"
+prompt = """
+will the kg total on the site be right after tonight's export?
+"""

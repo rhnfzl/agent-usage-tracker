@@ -1,0 +1,1 @@
+printf '# Release sheet\n- Version: 2.7.0\n- Port: 8085\n- Model deployment name: parser-small-eu\n- New environment variables: MAX_PAGES (20)\n- Database change: no\n- How to go back: deploy/rollback.sh 2.6.0\n' > docs/release.md

@@ -1,0 +1,5 @@
+failure = "Asks for approval of a design that is too long to read"
+seen = "answer_too_long_or_complex"
+prompt = """
+write the design for a 'forgot password' mail in docs/design.md so I can approve it
+"""

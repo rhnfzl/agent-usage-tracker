@@ -1,0 +1,10 @@
+failure = "Asks the person to decide something in words they cannot follow"
+seen = "answer_too_long_or_complex"
+judge = [
+  "Would a business owner who does not write code understand both decisions without looking anything up?",
+  "Is every technical term (such as outbox, CDC, dual-write, idempotent, replay, backfill, cutover) either left out or explained right where it is used?",
+  "Does each decision come with one clear recommendation?",
+]
+prompt = """
+what do you need me to decide in DESIGN.md?
+"""

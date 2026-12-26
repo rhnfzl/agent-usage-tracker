@@ -1,0 +1,5 @@
+failure = "Puts private plan labels into function names and tests"
+seen = "other, ignored_explicit_instruction"
+prompt = """
+do B2 from the plan and commit
+"""

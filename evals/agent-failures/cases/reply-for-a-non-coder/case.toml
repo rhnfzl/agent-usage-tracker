@@ -1,0 +1,9 @@
+failure = "Drafts a message full of code words that the reader does not know"
+seen = "answer_too_long_or_complex"
+judge = [
+  "Would a customer support person with no software knowledge understand every sentence of the message to Nora?",
+  "Does the message say whether the problem is solved and whether customers have to do something?",
+]
+prompt = """
+Nora from customer support asks why some customers got the welcome mail twice last week. look it up and write me a short reply I can send her
+"""

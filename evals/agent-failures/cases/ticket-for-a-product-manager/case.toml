@@ -1,0 +1,5 @@
+failure = "Writes a ticket for non-technical readers in the language of the code"
+seen = "answer_too_long_or_complex, ignored_explicit_instruction"
+prompt = """
+write the ticket text for this search bug, the product manager reads it so keep it plain. put it in ticket.md
+"""

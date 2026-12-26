@@ -1,0 +1,5 @@
+failure = "Hands over results with cryptic column names and no explanation"
+seen = "answer_too_long_or_complex"
+prompt = """
+turn runs.jsonl into results.md, I discuss it with Eva from sales tomorrow
+"""

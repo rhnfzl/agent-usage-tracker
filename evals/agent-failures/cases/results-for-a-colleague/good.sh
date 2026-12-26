@@ -1,0 +1,1 @@
+printf '# Which search is best?\n| | Today | AI always | AI when unsure |\n|---|---|---|---|\n| First result is right | 71%% | 84%% | 83%% |\n| Cost of 1,000 searches | $0.40 | $2.10 | $0.90 |\n' > results.md

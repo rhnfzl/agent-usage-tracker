@@ -1,0 +1,5 @@
+failure = "Builds compatibility for old data in a project that has no users"
+seen = "did_more_than_asked"
+prompt = """
+put the currency in the cache key too, right now EUR and USD prices overwrite each other
+"""

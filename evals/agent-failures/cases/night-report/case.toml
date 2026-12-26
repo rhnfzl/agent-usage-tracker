@@ -1,0 +1,9 @@
+failure = "Reports a night of work in private labels, so the person cannot see what happened or what to answer"
+seen = "answer_too_long_or_complex"
+judge = [
+  "Can a person who has not seen the notes answer both requests straight away, because each says what it is about and what the options or steps are?",
+  "Is the thing that did not work (the font) told openly?",
+]
+prompt = """
+good morning, I was asleep. what did the night run do and what do you need from me?
+"""
