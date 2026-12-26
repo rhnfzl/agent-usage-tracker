@@ -212,6 +212,18 @@ def test_console_script_still_records_every_spelling_of_pytest(repo, tmp_path, m
     assert len(recent(root)) == 1
 
 
+@pytest.mark.parametrize("extra, advised", [(0, True), (1, False)], ids=["at-limit", "over-limit"])
+def test_console_script_ignores_a_payload_over_the_limit(repo, tmp_path, monkeypatch, capsys, extra, advised):
+    from agent_usage_tracker import entry
+
+    raw = batch(repo[0], ("use-one", "pytest -q", FAILURE)).ljust(entry.HOOK_LIMIT + extra)
+    monkeypatch.setattr("sys.stdin", io.TextIOWrapper(io.BytesIO(raw)))
+    monkeypatch.setattr("sys.argv", ["aut", "advise", "hook", "--mode", "show",
+                                     "--root", str(tmp_path / "private")])
+    assert entry.main() == 0
+    assert (CI in capsys.readouterr().out) is advised
+
+
 @pytest.mark.parametrize("variable", ["AUT_ADVICE_ROOT", "XDG_DATA_HOME", "HOME"])
 def test_console_script_records_where_the_overview_reads(repo, tmp_path, monkeypatch, capsys, variable):
     from agent_usage_tracker import entry

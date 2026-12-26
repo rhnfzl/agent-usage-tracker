@@ -37,6 +37,8 @@ def test_frequent_commands_load_neither_the_cli_nor_config_nor_collectors(argv, 
     code = ("import sys; from agent_usage_tracker.entry import main; status = main(); "
             "heavy = [n for n in ('cli', 'config', 'collectors', 'push', 'improve.store', 'label.core')"
             " if 'agent_usage_tracker.' + n in sys.modules]; sys.exit(status or ' '.join(heavy) or 0)")
+    if argv == ["statusline"]:              # it writes nothing and needs no time zone
+        code = code.replace("; sys.exit", "; heavy += {'tempfile', 'zoneinfo'} & sys.modules.keys(); sys.exit")
     done = subprocess.run([sys.executable, "-c", code, *argv], input=stdin, capture_output=True, text=True)
     assert (done.returncode, done.stderr) == (0, "")
     assert done.stdout
