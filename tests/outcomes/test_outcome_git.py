@@ -39,16 +39,37 @@ def test_fetch_failure_and_timeout_are_counted(world):
         assert sum(c.fetched_at > 0 for c in clones) == 1 and og.FETCH_TIMEOUT_S == 30
 
 
-def test_find_clones_dedups_worktrees_and_skips_vendored(world):
+def test_find_clones_dedups_worktrees_and_skips_vendored(world, monkeypatch):
+    walked: list[Path] = []
+    real = os.walk
+
+    def walk(top, **kwargs):                 # rmtree on Windows walks with options
+        for step in real(top, **kwargs):
+            walked.append(Path(step[0]))
+            yield step
+    monkeypatch.setattr(og.os, "walk", walk)
     with tempfile.TemporaryDirectory() as d:
         work, s = world(Path(d))
-        _g(work, "worktree", "add", "-q", str(Path(d) / "projects" / "wt"), "-b", "wt-branch")
+        wt, sub = Path(d) / "projects" / "wt", work / "sub"
+        _g(work, "worktree", "add", "-q", str(wt), "-b", "wt-branch")
+        (wt / "pkg").mkdir()
         nm = Path(d) / "projects" / "node_modules" / "dep"
         nm.mkdir(parents=True)
         _g(nm, "init", "-q")
         clones = oc.find_clones([str(Path(d) / "projects"), str(Path(d) / "nope")],
                                 RepoKeys(SALT))
         assert len(clones) == 1, clones
+        assert wt in walked and wt / "pkg" not in walked, "a linked worktree is not walked"
+        # a submodule's .git is a file too, but it is a repository of its own
+        modules = work / ".git" / "modules"
+        modules.mkdir()
+        _g(work, "init", "-q", "--separate-git-dir", str(modules / "sub"), str(sub))
+        (sub / "pkg").mkdir()
+        assert len(oc.find_clones([str(Path(d) / "projects")], RepoKeys(SALT))) == 2
+        assert sub / "pkg" in walked and wt / "pkg" not in walked
+        monkeypatch.setattr(og, "_common_dir", lambda path: None)    # git failed: walk on
+        oc.find_clones([str(Path(d) / "projects")], RepoKeys(SALT))
+        assert wt / "pkg" in walked
 
 
 def test_local_branch_is_never_the_default():
@@ -252,6 +273,57 @@ def test_resolve_shas_never_downloads_what_a_partial_clone_lacks(world):
         _g(work, "push", "-q", "origin", "HEAD:refs/heads/later")
         clone = oc.Clone(str(partial), None, None, None)
         held = og.resolve_shas(clone, [s["A"], later])
+        assert held is not None and set(held) == {s["A"]}, held
+
+
+def _lookups(monkeypatch, *, listing_fails: bool = False) -> list[str]:
+    """Every sha that resolve_shas looks up from here on."""
+    asked: list[str] = []
+    real = og.run_git
+
+    def spy(path, *args, inp=None, **kw):
+        if "--batch-check" in args:
+            asked.extend(inp.splitlines())
+        if "--batch-all-objects" in args and listing_fails:
+            return None
+        return real(path, *args, inp=inp, **kw)
+    monkeypatch.setattr(og, "run_git", spy)
+    return asked
+
+
+def test_resolve_shas_looks_up_only_what_the_clone_can_hold(monkeypatch, world):
+    """Each clone was asked about every sha of every repo, and a miss is the slow case."""
+    with tempfile.TemporaryDirectory() as d:
+        work, s = world(Path(d))
+        clone = oc.Clone(str(work), None, None, None)
+        absent = [f"{i:040x}" for i in range(1000)]
+        asked = _lookups(monkeypatch)
+        held = og.resolve_shas(clone, [*absent, s["A"][:7]])
+        assert held is not None and held[s["A"][:7]].full == s["A"] and len(held) == 1, held
+        assert asked == [s["A"][:7] + "^{commit}"]
+        asked.clear()
+        assert og.resolve_shas(clone, absent) == {} and asked == []
+        empty = Path(d) / "empty"
+        empty.mkdir()
+        _g(empty, "init", "-q")
+        assert og.resolve_shas(oc.Clone(str(empty), None, None, None), [s["A"]]) == {}
+
+
+def test_resolve_shas_looks_up_every_sha_when_the_listing_fails(monkeypatch, world):
+    with tempfile.TemporaryDirectory() as d:
+        work, s = world(Path(d))
+        asked = _lookups(monkeypatch, listing_fails=True)
+        held = og.resolve_shas(oc.Clone(str(work), None, None, None), ["0" * 40, s["A"]])
+        assert held is not None and set(held) == {s["A"]} and len(asked) == 2, (held, asked)
+
+
+def test_resolve_shas_finds_a_commit_held_by_an_alternate(world):
+    with tempfile.TemporaryDirectory() as d:
+        work, s = world(Path(d))
+        shared = Path(d) / "shared"
+        _g(Path(d), "clone", "-q", "-s", str(work), str(shared))
+        assert not [f for f in (shared / ".git" / "objects").rglob("*") if len(f.name) == 38]
+        held = og.resolve_shas(oc.Clone(str(shared), None, None, None), [s["A"]])
         assert held is not None and set(held) == {s["A"]}, held
 
 

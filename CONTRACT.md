@@ -445,7 +445,8 @@ file name is stored. All three tables are insert-only: readers take the latest r
 `aut outcomes [--fetch] [--dry-run]` reads the `commit` rows and the git clones under
 `outcome_repo_roots` (one per git common dir; repo_key -> clone is held in memory for the run)
 and writes `agents.commit_outcome (sha, repo_key, state, survival, decided_at)` only when a
-commit's `(state, survival)` differs from its latest stored row.
+commit's `(state, survival)` differs from its latest stored row. It does not look for clones inside
+a linked worktree, so a separate repository there (or a submodule's checkout) is not read.
 
 | state | rule |
 |---|---|

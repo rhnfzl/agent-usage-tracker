@@ -127,6 +127,16 @@ def _clone_at(path: str, common: str, keys: RepoKeys) -> Clone:
                  readable and url is not None)
 
 
+def _linked_worktree(path: str) -> bool:
+    """Whether path's .git is a file naming .../worktrees/<name> (a submodule's is in modules/)."""
+    try:
+        with open(os.path.join(path, ".git"), encoding="utf-8", errors="replace") as f:
+            gitdir = f.read().strip()
+    except OSError:                          # a directory, as in a normal clone, or unreadable
+        return False
+    return os.path.basename(os.path.dirname(gitdir)) == "worktrees"
+
+
 def find_clones(roots: list[str], keys: RepoKeys) -> list[Clone]:
     """One Clone per repository (worktrees of one repo share a git common dir). A repository git
     could not identify is an unreadable Clone: dropping it would make its commits look gone."""
@@ -143,6 +153,8 @@ def find_clones(roots: list[str], keys: RepoKeys) -> list[Clone]:
                 elif common and os.path.realpath(common) not in seen:
                     seen.add(os.path.realpath(common))
                     out.append(_clone_at(dirpath, common, keys))
+                if common and _linked_worktree(dirpath):
+                    dirnames[:] = []         # the same repository again: do not walk its checkout
             dirnames[:] = [] if depth >= _MAX_DEPTH else \
                 [n for n in dirnames if n not in _SKIP_DIRS]
     return out
@@ -193,6 +205,16 @@ def fetch_clones(clones: list[Clone]) -> tuple[int, int]:
 def resolve_shas(clone: Clone, shas: list[str]) -> dict[str, ResolvedCommit] | None:
     """sha (as stored, possibly abbreviated) -> its full sha and committer time, for those it
     holds; None when git failed."""
+    # A lookup git misses costs far more than a listed name: ask only about prefixes the clone holds.
+    listed = run_git(clone.path, "cat-file", "--batch-all-objects", "--unordered", "--buffer",
+                     "--batch-check=%(objectname)", env=_LOCAL_ONLY)
+    if listed is not None:    # a failed listing says nothing: look every sha up
+        width = listed.find("\n") + 1 or 1    # same-width lines; slicing saves splitlines' memory
+        near = {s[:7] for s in shas}.intersection(
+            listed[i:i + 7] for i in range(0, len(listed), width))
+        shas = [s for s in shas if s[:7] in near]
+        if not shas:
+            return {}
     out = run_git(clone.path, "cat-file", "--batch-check",
                inp="".join(f"{s}^{{commit}}\n" for s in shas), env=_LOCAL_ONLY)
     if out is None:

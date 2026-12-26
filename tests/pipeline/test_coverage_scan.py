@@ -344,7 +344,7 @@ def test_large_valid_watermark_has_a_separate_read_budget(world):
     report = coverage.build_report(load_config())
     assert not any(issue["code"] == "state_unreadable" for issue in report["issues"])
     assert report["state_status"] == "available"
-    assert report["read_limits"]["state_json_bytes"] == 64 * 1024 * 1024
+    assert report["read_limits"]["state_json_bytes"] == 256 * 1024 * 1024
 
 
 def test_watermark_read_budget_is_reported_as_limited_not_corrupt(world, monkeypatch):

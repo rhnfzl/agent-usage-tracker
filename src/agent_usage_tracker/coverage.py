@@ -18,7 +18,7 @@ from .config import Config
 from .state import _locked, atomic_write_text, state_path
 
 MAX_JSON_BYTES = 8 * 1024 * 1024
-MAX_STATE_JSON_BYTES = 64 * 1024 * 1024
+MAX_STATE_JSON_BYTES = 256 * 1024 * 1024
 MAX_ENTRIES = 4096
 MAX_DEPTH = 8
 MAX_COLLECTORS = 128
