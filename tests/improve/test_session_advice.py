@@ -160,7 +160,7 @@ def shell_call(command):
                        "tool_input": {"command": command}}).encode()
 
 
-@pytest.mark.parametrize("raw, cli_calls", [
+@pytest.mark.parametrize("raw, hook_calls", [
     (shell_call("cd tests && pytest -q"), 0),
     (shell_call("pytest -q | tail -5"), 0),
     (shell_call(["pytest"]), 0),
@@ -171,17 +171,19 @@ def shell_call(command):
     (b'{"tool_calls": 5, "cwd": "pytest"}', 1),
     (b"[" * 100_000 + b"pytest", 1),
 ], ids=["cd", "pipe", "list-command", "plain", "batch", "cut", "list", "calls", "deep"])
-def test_console_script_loads_the_cli_only_for_plain_pytest_or_odd_payloads(monkeypatch, capsys, raw,
-                                                                            cli_calls):
+def test_console_script_runs_the_hook_only_for_plain_pytest_or_odd_payloads(monkeypatch, capsys, raw,
+                                                                            hook_calls):
     from agent_usage_tracker import cli, entry
+    from agent_usage_tracker.improve import advice_hook
 
     seen = []
-    monkeypatch.setattr(cli, "main", lambda: seen.append(sys.stdin.buffer.read()) or 0)
+    monkeypatch.setattr(cli, "main", lambda: pytest.fail("loaded the full CLI"))
+    monkeypatch.setattr(advice_hook, "handle_batch", lambda raw, *_: seen.append(raw) or {})
     monkeypatch.setattr("sys.stdin", io.TextIOWrapper(io.BytesIO(raw)))
     monkeypatch.setattr("sys.argv", ["aut", "advise", "hook"])
     assert entry.main() == 0
-    assert seen == [raw] * cli_calls
-    assert capsys.readouterr().out == ("" if cli_calls else "{}\n")
+    assert seen == [raw] * hook_calls
+    assert capsys.readouterr().out == "{}\n"
 
 
 def test_installed_commands_start_in_the_light_entry_module():
@@ -208,6 +210,26 @@ def test_console_script_still_records_every_spelling_of_pytest(repo, tmp_path, m
     assert entry.main() == 0
     assert capsys.readouterr().out == "{}\n"
     assert len(recent(root)) == 1
+
+
+@pytest.mark.parametrize("variable", ["AUT_ADVICE_ROOT", "XDG_DATA_HOME", "HOME"])
+def test_console_script_records_where_the_overview_reads(repo, tmp_path, monkeypatch, capsys, variable):
+    from agent_usage_tracker import entry
+    from agent_usage_tracker.improve.advice_hook import recent
+    from agent_usage_tracker.overview_cli import advice_root
+
+    for name in ("AUT_ADVICE_ROOT", "XDG_DATA_HOME"):
+        monkeypatch.delenv(name, raising=False)
+    if variable == "HOME":
+        monkeypatch.setattr(Path, "home", lambda: tmp_path / "private")
+    else:
+        monkeypatch.setenv(variable, str(tmp_path / "private"))
+    raw = batch(repo[0], ("use-one", "pytest -q", FAILURE))
+    monkeypatch.setattr("sys.stdin", io.TextIOWrapper(io.BytesIO(raw)))
+    monkeypatch.setattr("sys.argv", ["aut", "advise", "hook"])
+    assert entry.main() == 0
+    assert advice_root().is_relative_to(tmp_path / "private")
+    assert len(recent(advice_root())) == 1
 
 
 @pytest.mark.parametrize("options", [["--client", "other"], ["--mode"], ["--unknown", "x"],

@@ -18,9 +18,10 @@ import json
 import os
 import stat
 import sys
-import tempfile
 from pathlib import Path
 from typing import Any, Iterable, Iterator
+
+from .errors import AutError
 
 
 def state_path() -> Path:
@@ -28,6 +29,12 @@ def state_path() -> Path:
         return Path(os.environ["AUT_STATE"]).expanduser()
     base = os.environ.get("XDG_STATE_HOME", str(Path.home() / ".local" / "state"))
     return Path(base) / "agent-usage-tracker" / "state.json"
+
+
+def data_dir() -> Path:
+    """Where private data lives that never leaves this machine: labels, the improve store, advice."""
+    base = os.environ.get("XDG_DATA_HOME", str(Path.home() / ".local" / "share"))
+    return Path(base) / "aut"
 
 
 def _warn_unusable(path: Path, reason: str) -> None:
@@ -59,7 +66,6 @@ def load_state() -> dict[str, Any]:
     except FileNotFoundError:
         return {"collectors": {}}       # first run on this machine: genuinely nothing yet
     except OSError as exc:
-        from .config import AutError    # here because config imports this module
         raise AutError(f"aut: could not read {path} ({exc}); fix its owner or mode") from exc
     except ValueError as exc:           # JSONDecodeError and UnicodeDecodeError are ValueErrors
         _warn_unusable(path, str(exc))
@@ -154,6 +160,7 @@ def atomic_write_text(path: Path, text: str, *, shared: bool = False,
     a half-written file. Creates the parent directory. The file is private to this user unless
     `shared`, for a file other users or services may read: then it gets the mode a plain write
     would."""
+    import tempfile     # slow to load, and a status line writes nothing
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=str(path.parent), suffix=".tmp")
     try:

@@ -11,11 +11,12 @@ from pathlib import Path
 import re
 import sqlite3
 import stat
-from typing import Any, Final
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+from typing import TYPE_CHECKING, Any, Final
 
-from .config import Config
 from .state import _locked, atomic_write_text, state_path
+
+if TYPE_CHECKING:       # the status line imports this module and needs no config
+    from .config import Config
 
 MAX_JSON_BYTES = 8 * 1024 * 1024
 MAX_STATE_JSON_BYTES = 256 * 1024 * 1024
@@ -329,6 +330,8 @@ def _delivery() -> dict[str, Any]:
 
 
 def _publication(declaration: dict[str, str], now: datetime) -> dict[str, Any]:
+    from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
     result: dict[str, Any] = {"id": declaration["id"], "timezone": declaration["timezone"],
                              "status": "unknown", "reason": "receipt_unavailable"}
     try:

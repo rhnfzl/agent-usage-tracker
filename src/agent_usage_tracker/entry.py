@@ -1,4 +1,4 @@
-"""The console script: answers the common advice hook call without loading the CLI."""
+"""The console script: answers the advice hook and the quota commands without the full CLI."""
 
 from __future__ import annotations
 
@@ -6,7 +6,8 @@ import io
 import sys
 
 HOOK_LIMIT = 512 * 1024
-_CHOICES = {"--client": ("claude", "codex", "cursor", "pi"), "--mode": ("record", "show")}
+CLIENTS = ("claude", "codex", "cursor", "pi")
+_CHOICES = {"--client": CLIENTS, "--mode": ("record", "show")}
 
 
 def _valid_hook_call(argv: list[str]) -> bool:
@@ -34,17 +35,47 @@ def _may_run_pytest(raw: bytes) -> bool:
         rows = [payload, *(payload.get("tool_calls") or [])]
         inputs = [row.get("tool_input") for row in rows if isinstance(row, dict)]
     except (AttributeError, RecursionError, TypeError, ValueError):
-        return True                         # the full CLI judges every odd payload
+        return True                         # the hook itself judges every odd payload
     return any(isinstance(value, dict) and isinstance(value.get("command"), str)
                and pytest_command(value["command"]) for value in inputs)
 
 
+def _run_light(argv: list[str]) -> int | None:
+    """Run a command with only its own module loaded. None for help or a usage error: the full
+    parser writes that text."""
+    import argparse
+    from contextlib import redirect_stderr, redirect_stdout
+
+    from .errors import report_errors
+    parser = argparse.ArgumentParser(prog="aut")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    if argv[0] == "advise":
+        from .improve import advice_cli
+        advice_cli.register(sub)
+        run = advice_cli.run
+    else:
+        from . import quota_cli
+        quota_cli.register(sub)
+        run = quota_cli.COMMANDS[argv[0]]
+    try:
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            args = parser.parse_args(argv)
+    except SystemExit:
+        return None
+    return report_errors(lambda: run(args))
+
+
 def main() -> int:
-    if _valid_hook_call(sys.argv[1:]):
+    argv = sys.argv[1:]
+    light = argv[:1] in (["quota"], ["statusline"], ["delivery-notices"])
+    if _valid_hook_call(argv):
         raw = sys.stdin.buffer.read(HOOK_LIMIT + 1)
         if not _may_run_pytest(raw):        # advice needs a plain pytest command
             print("{}")
             return 0
         sys.stdin = io.TextIOWrapper(io.BytesIO(raw))
+        light = True
+    if light and (code := _run_light(argv)) is not None:
+        return code
     from .cli import main as cli_main
     return cli_main()
