@@ -14,6 +14,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -70,6 +71,129 @@ def test_find_clones_dedups_worktrees_and_skips_vendored(world, monkeypatch):
         monkeypatch.setattr(og, "_common_dir", lambda path: None)    # git failed: walk on
         oc.find_clones([str(Path(d) / "projects")], RepoKeys(SALT))
         assert wt / "pkg" in walked
+
+
+def _find_clones_one_by_one(roots, keys):
+    """find_clones as it was before it used threads: what it must still answer, order included."""
+    seen: set = set()
+    out = []
+    for root in roots:
+        base = os.path.expanduser(root)
+        for dirpath, dirnames, filenames in os.walk(base):
+            depth = dirpath[len(base):].count(os.sep)
+            if ".git" in dirnames or ".git" in filenames:
+                common = og._common_dir(dirpath)
+                if common is None:
+                    out.append(og.Clone(dirpath, None, None, None, readable=False))
+                elif common and os.path.realpath(common) not in seen:
+                    seen.add(os.path.realpath(common))
+                    out.append(og._clone_at(dirpath, common, keys))
+                if common and og._linked_worktree(dirpath):
+                    dirnames[:] = []
+            dirnames[:] = [] if depth >= og._MAX_DEPTH else \
+                [n for n in dirnames if n not in og._SKIP_DIRS]
+    return out
+
+
+def test_threaded_find_clones_answers_as_the_serial_walk_did(world, monkeypatch):
+    with tempfile.TemporaryDirectory() as d:
+        work, _s = world(Path(d))
+        root = Path(d) / "projects"
+
+        def repo(*parts: str) -> Path:
+            path = root.joinpath(*parts)
+            path.mkdir(parents=True)
+            _g(path, "init", "-q")
+            _g(path, "remote", "add", "origin", f"https://github.com/acme/{parts[-1]}.git")
+            return path
+        for name in ("a", "m", "z"):
+            repo(name)
+            repo(name, "inner", "nested")
+            _g(work, "worktree", "add", "-q", str(root / name / "wt"), "-b", f"wt-{name}")
+        repo("a", "wt", "hidden")                              # in a linked worktree: not read
+        repo("1", "2", "3", "4", "5", "deepest")
+        repo("1", "2", "3", "4", "5", "6", "below-a-slashed-root")
+        repo("1", "2", "3", "4", "5", "6", "7", "too-deep")
+        repo("node_modules", "dep")
+        modules = work / ".git" / "modules"
+        modules.mkdir()
+        _g(work, "init", "-q", "--separate-git-dir", str(modules / "sub"), str(work / "sub"))
+        repo("work", "sub", "in-submodule")
+        repo("marked", "below")
+        (root / "marked" / ".git").write_text("")              # no repository, so it hides nothing
+        repo("gone", "below")
+        (root / "gone" / ".git").write_text("gitdir: /nowhere/.git/worktrees/gone\n")
+        for parts in (("bad-1",), ("bad-1", "below"), ("bad-2",)):
+            repo(*parts)
+        real = og._common_dir                                  # git cannot answer for bad-*
+        monkeypatch.setattr(og, "_common_dir",
+                            lambda p: None if Path(p).name.startswith("bad-") else real(p))
+        outside = Path(d) / "outside"
+        outside.mkdir()
+        _g(outside, "init", "-q")
+        locked = repo("locked")
+        if os.name != "nt":                                    # a symlink needs a privilege there
+            (root / "link").symlink_to(outside, target_is_directory=True)
+            (root / "loop").symlink_to(root, target_is_directory=True)
+            (Path(d) / "root-link").symlink_to(root, target_is_directory=True)
+            locked.chmod(0)
+        try:
+            for roots in ([root], [f"{root}{os.sep}"], [root / "m", root], [root, root / "bad-1"],
+                          [Path(d) / "missing", Path(d) / "root-link"], []):
+                paths = [str(r) for r in roots]
+                want = _find_clones_one_by_one(paths, RepoKeys(SALT))
+                assert og.find_clones(paths, RepoKeys(SALT)) == want, roots
+                found = {Path(c.path).name for c in want}
+                assert not found & {"hidden", "dep", "outside", "too-deep"}, found
+                if root in roots:
+                    assert {"deepest", "below", "in-submodule", "bad-1", "bad-2"} <= found, found
+        finally:
+            locked.chmod(0o755)
+
+
+def test_find_clones_waits_for_folders_and_git_side_by_side(tmp_path, monkeypatch):
+    """Each fake waits for a second caller, so a serial walk breaks the barrier."""
+    for name in ("a", "b"):
+        (tmp_path / name / ".git").mkdir(parents=True)
+    git, read = threading.Barrier(2, timeout=30), threading.Barrier(2, timeout=30)
+
+    def common_dir(path):
+        git.wait()
+        return path
+
+    def clone_at(path, common, keys):
+        read.wait()
+        return og.Clone(path, None, None, None)
+    monkeypatch.setattr(og, "_common_dir", common_dir)
+    monkeypatch.setattr(og, "_clone_at", clone_at)
+    assert len(og.find_clones([str(tmp_path)], RepoKeys(SALT))) == 2
+
+
+def test_find_clones_asks_again_alone_when_git_failed_in_the_pool(world, monkeypatch):
+    """Side by side, a slow machine's git calls time out that would each finish alone. Taken as
+    final, that made a healthy clone unreadable and walked into a linked worktree."""
+    with tempfile.TemporaryDirectory() as d:
+        work, _s = world(Path(d))
+        wt = Path(d) / "projects" / "wt"
+        _g(work, "worktree", "add", "-q", str(wt), "-b", "wt-branch")
+        (wt / "nested").mkdir()
+        _g(wt / "nested", "init", "-q")
+        roots = [str(Path(d) / "projects")]
+        want = og.find_clones(roots, RepoKeys(SALT))
+        assert len(want) == 1 and want[0].readable, want
+        in_pool = []
+
+        def only_alone(real, failed):
+            def call(path):
+                if threading.current_thread() is threading.main_thread():
+                    return real(path)
+                in_pool.append(path)
+                return failed
+            return call
+        monkeypatch.setattr(og, "_common_dir", only_alone(og._common_dir, None))
+        monkeypatch.setattr(og, "_default_ref", only_alone(og._default_ref, (None, False)))
+        assert og.find_clones(roots, RepoKeys(SALT)) == want
+        assert len(in_pool) == 3, in_pool                      # two .git folders, then one clone
 
 
 def test_local_branch_is_never_the_default():
