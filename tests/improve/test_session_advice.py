@@ -145,13 +145,43 @@ def test_hook_cli_defaults_to_record_only(repo, tmp_path, monkeypatch, capsys):
 def test_console_script_answers_other_commands_without_the_cli():
     from agent_usage_tracker.improve.advice_setup import CLIENTS
 
-    payload = batch("/work/project", ("use-one", "ls", "\x1b[1mREADME.md\x1b[0m"))
+    payload = batch("/work/project", ("use-one", "ls", "\x1b[1mREADME.md\x1b[0m"),
+                    ("use-two", "grep -rn pytest docs", "pytest.ini"))
     code = ("import sys; from agent_usage_tracker.entry import main; status = main(); "
             "sys.exit(status or 'agent_usage_tracker.cli' in sys.modules)")
     for client in CLIENTS:
         done = subprocess.run([sys.executable, "-c", code, "advise", "hook", "--client", client,
                                "--mode", "show"], input=payload, capture_output=True)
         assert (done.returncode, done.stdout.split(), done.stderr) == (0, [b"{}"], b"")
+
+
+def shell_call(command):
+    return json.dumps({"cwd": "/work/pytest", "tool_name": "Shell",
+                       "tool_input": {"command": command}}).encode()
+
+
+@pytest.mark.parametrize("raw, cli_calls", [
+    (shell_call("cd tests && pytest -q"), 0),
+    (shell_call("pytest -q | tail -5"), 0),
+    (shell_call(["pytest"]), 0),
+    (shell_call("pytest -q"), 1),
+    (batch("/work", ("use-one", "ls", "ok"), ("use-two", "python3 -m pytest", "ok")), 1),
+    (b'{"pytest":', 1),
+    (b'["pytest"]', 1),
+    (b'{"tool_calls": 5, "cwd": "pytest"}', 1),
+    (b"[" * 100_000 + b"pytest", 1),
+], ids=["cd", "pipe", "list-command", "plain", "batch", "cut", "list", "calls", "deep"])
+def test_console_script_loads_the_cli_only_for_plain_pytest_or_odd_payloads(monkeypatch, capsys, raw,
+                                                                            cli_calls):
+    from agent_usage_tracker import cli, entry
+
+    seen = []
+    monkeypatch.setattr(cli, "main", lambda: seen.append(sys.stdin.buffer.read()) or 0)
+    monkeypatch.setattr("sys.stdin", io.TextIOWrapper(io.BytesIO(raw)))
+    monkeypatch.setattr("sys.argv", ["aut", "advise", "hook"])
+    assert entry.main() == 0
+    assert seen == [raw] * cli_calls
+    assert capsys.readouterr().out == ("" if cli_calls else "{}\n")
 
 
 def test_installed_commands_start_in_the_light_entry_module():
