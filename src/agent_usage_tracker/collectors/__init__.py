@@ -56,11 +56,22 @@ REGISTRY: dict[str, Collector] = {
 
 
 def _stamped(collect: Collect, cfg: Config, wm: dict[str, Any],
-             snapshot: FileSnapshot) -> Generator[Batch, None, None]:
-    linked = collect is not t3.collect and "t3" in cfg.agents and bool(cfg.t3_activity_since)
-    read_at = datetime.now(timezone.utc)
-    bindings = t3.native_bindings(cfg) if linked else {}
-    clients = t3.native_clients(cfg, wm) if linked and collect is codex.collect else set()
+             snapshot: FileSnapshot, name: str) -> Generator[Batch, None, None]:
+    linked = (name in t3.NATIVE_COLLECTORS and "t3" in cfg.agents
+              and bool(cfg.t3_activity_since))
+    read_at: datetime | None = None
+    bindings: dict[tuple[str, str], list[t3.Binding]] = {}
+    clients: set[tuple[str, str]] = set()
+
+    def read_links() -> None:
+        nonlocal read_at, bindings, clients
+        read_at = datetime.now(timezone.utc)    # before the read: a run that starts meanwhile is newer
+        bindings = t3.native_bindings(cfg)
+        if name == codex.NAME:
+            clients = t3.native_clients(cfg, wm)
+
+    if linked and not snapshot.frozen:      # a later pass often has no rows, so it reads at its first
+        read_links()
     with file_snapshot(snapshot):
         source = collect(cfg, wm)
     try:
@@ -71,12 +82,10 @@ def _stamped(collect: Collect, cfg: Config, wm: dict[str, Any],
             except StopIteration:
                 return
             # A long native scan can reach app runs that started after its first snapshot.
-            if linked and any(stamp and stamp.tzinfo and stamp >= read_at
-                              for event in events if (stamp := parse_ts(event.ts))):
-                read_at = datetime.now(timezone.utc)
-                bindings = t3.native_bindings(cfg)
-                if collect is codex.collect:
-                    clients = t3.native_clients(cfg, wm)
+            if linked and events and (read_at is None or any(
+                    stamp and stamp.tzinfo and stamp >= read_at
+                    for event in events if (stamp := parse_ts(event.ts)))):
+                read_links()
             if bindings or clients:
                 events = t3.canonicalize(list(events), bindings, clients,
                                          parse_ts(cfg.t3_activity_since))
@@ -89,6 +98,16 @@ def _stamped(collect: Collect, cfg: Config, wm: dict[str, Any],
                 close()
 
 
+def _seen(wm: dict[str, Any]) -> tuple[dict[str, Any] | None, str]:
+    """What drain() compares to see that a pass changed wm. `files` can hold tens of MB, and a
+    collector replaces its entries and never edits one in place, so a shallow copy shows every
+    change. An _upgrade_state does edit entries, and it changes `state_v` with them."""
+    files = wm.get("files")
+    kept = dict(files) if isinstance(files, dict) else None
+    rest = {k: v for k, v in wm.items() if k != "files" or kept is None}
+    return kept, json.dumps(rest, sort_keys=True, default=str)
+
+
 def drain(collect: Collect, cfg: Config, wm: dict[str, Any], name: str) -> Iterator[Iterator[Batch]]:
     """One iterator of batches per pass of collect() over wm, each row stamped with this machine,
     until a pass leaves wm unchanged. Native JSONL files stop at their first observed lengths;
@@ -96,17 +115,19 @@ def drain(collect: Collect, cfg: Config, wm: dict[str, Any], name: str) -> Itera
     they settle after one pass. The consumer applies a pass's advances before asking for the next;
     what it does with a row (validate, dedup, send) is its own."""
     snapshot = FileSnapshot()
+    before = _seen(wm)
     for _ in range(MAX_DRAIN_PASSES):
-        before = json.dumps(wm, sort_keys=True, default=str)
-        batches = _stamped(collect, cfg, wm, snapshot)
+        batches = _stamped(collect, cfg, wm, snapshot, name)
         try:
             yield batches
         finally:
             batches.close()
             snapshot.restart_deferred()
         snapshot.frozen = True
-        if json.dumps(wm, sort_keys=True, default=str) == before:
+        after = _seen(wm)
+        if after == before:
             return
+        before = after
     print(f"aut: warning: {name} hit the drain-pass cap ({MAX_DRAIN_PASSES}), so more rows remain "
           "unread: a scan continues from here next run; export and backfill would restart.",
           file=sys.stderr)
