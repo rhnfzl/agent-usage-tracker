@@ -370,3 +370,18 @@ def test_oversize_bundle_is_refused_like_its_audit(tmp_path, monkeypatch):
         reader.search("cache", mode="ranked")
     assert redact.call_count == 0
     assert reader.search("cache")["fallback_reason"] == ranked_search.TOO_LARGE
+
+
+def test_damaged_capture_in_an_oversize_scope_is_still_never_served(tmp_path, monkeypatch):
+    store, sessions, _ = _oversize(tmp_path, monkeypatch, count_first=True)
+    capture = store.put("session_content", {"note": {"text": "cache", "attachment_omitted": False}})
+    damaged = store.put("sessions", {"agent": "codex", "coverage": {}, "full_content_id": capture,
+                                     "events": [{"id": "note", "kind": "reply", "text": "cache"}]})
+    audit = store.put("audits", {"session_ids": [damaged, *sessions], "coverage": {}})
+    store.path("session_content", capture).write_text("{}\n")
+    reader = Evidence("redacted", store, audit)
+    with pytest.raises(ranked_search.WordSearchUnavailable):
+        reader.search("cache", mode="ranked")
+    for mode in ("auto", "exact"):
+        with pytest.raises(AutError, match="private record changed"):
+            reader.search("cache", mode=mode)
