@@ -15,7 +15,7 @@ from concurrent.futures import ProcessPoolExecutor
 from datetime import datetime, timezone
 from dataclasses import replace
 from functools import partial
-from multiprocessing import get_context
+from multiprocessing import current_process, get_context
 from typing import Any, Callable, Iterator, Sequence, TextIO, TypedDict
 
 from . import diagnostics
@@ -28,6 +28,7 @@ from .push import (COLUMNS, ScanStatus, deliver_scan_rows, error_type_name, make
                    redacted_error, replay_outbox, scan_row, send_activity_rows, send_session_rows)
 from .repo_keys import refuse_new_salt, require_readable_salt
 from .state import collector_wm, load_state, save_state
+from .workers import end_with_parent
 
 BATCH = 500
 
@@ -322,6 +323,10 @@ def _one_shot_batches(name: str, cfg: Config, wm: dict[str, Any], failed: set[st
     """All of a collector's batches for a one-shot command, which calls each batch's advance
     itself: an unavailable source ends that pass, and its name goes into `failed` when the collector
     can emit a kind of row in `keeps`. Otherwise the command is missing nothing."""
+    # Python's own test for a script without a __main__ guard, whose top level a starting read-ahead
+    # worker runs again. End that worker here, or every one of them repeats all the work.
+    if getattr(current_process(), "_inheriting", False):
+        raise RuntimeError('a script that reads usage needs an `if __name__ == "__main__":` guard')
     for batches in drain(REGISTRY[name].collect, cfg, wm, name):
         try:
             yield from batches
@@ -339,6 +344,12 @@ def _read_shard(name: str, cfg: Config, index: int, count: int) -> None:
             advance_watermark()
 
 
+def _start_reader() -> None:
+    end_with_parent()
+    if hasattr(os, "nice"):     # not on Windows
+        os.nice(10)             # several busy processes: whatever the user does comes first
+
+
 def read_ahead(name: str, cfg: Config) -> None:
     """Parse a tailing collector's uncached logs in several processes, for the report that called
     to find in the usage cache. Best effort: the report parses whatever is still missing."""
@@ -346,7 +357,8 @@ def read_ahead(name: str, cfg: Config) -> None:
     if count < 2:
         return
     try:
-        with ProcessPoolExecutor(count, mp_context=get_context("spawn")) as pool:
+        with ProcessPoolExecutor(count, mp_context=get_context("spawn"),
+                                 initializer=_start_reader) as pool:
             for done in [pool.submit(_read_shard, name, cfg, i, count) for i in range(count)]:
                 done.result()
     except Exception as exc:
