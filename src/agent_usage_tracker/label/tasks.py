@@ -512,7 +512,10 @@ def _outcome_units(task: Task, src: Source, since: datetime, until: datetime | N
     start = datetime(1970, 1, 1, tzinfo=timezone.utc) if src.mature_outcomes else since
     eps = [e for e in src.episodes(start) if e["outcome"] == "no_code" and e["first_ts"] < now]
     text_since = min([start, *(e["first_ts"] for e in eps)])
-    steers = [r for r in _context_steers(src, src.steers(text_since)) if r["ts"] < now] if eps else []
+    # by session, not by steer: the Codex reader matches a log's old prompt ids as one set
+    sessions = {m["session_id"] for ep in eps for m in ep["members"]}
+    steers = [r for r in _context_steers(src, src.steers(text_since))
+              if r["ts"] < now and r["session_id"] in sessions] if eps else []
     text = src.texts(steers, until)
     out = []
     for ep in eps:

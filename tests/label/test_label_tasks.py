@@ -174,6 +174,35 @@ def test_soft_outcome_only_no_code(tmp_path):
     assert again.ts == reqs[0].ts and core.label_event(again, res).event_id != first
 
 
+def test_soft_outcome_reads_only_the_logs_of_no_code_episodes(tmp_path, monkeypatch):
+    for sid in ("open", "shipped", "alone"):
+        _claude_log(tmp_path, sid, [(f"{sid}-1", "look into the queue"), (f"{sid}-2", "park it")])
+    log = tmp_path / ".claude" / "projects" / "-p" / "open.jsonl"
+    prompt, later = log.read_text().splitlines()
+    reply = json.dumps({"type": "assistant", "sessionId": "open", "message": {
+        "role": "assistant", "content": [{"type": "text", "text": "the queue is idle"}]}})
+    log.write_text("\n".join([prompt, reply, later]) + "\n")
+    steers = [_steer(f"{sid}-{n}", sid, DAY1 + timedelta(minutes=n))
+              for sid in ("open", "shipped", "alone") for n in (1, 2)]
+    ep = {"first_ts": DAY1, "last_ts": DAY1 + timedelta(minutes=1)}
+    eps = [{**ep, "id": "e1", "outcome": "no_code", "members": [_member("open")]},
+           {**ep, "id": "e2", "outcome": "shipped", "members": [_member("shipped")]}]
+    read, texts = [], tasks.claude_code.steer_texts
+
+    def steer_texts(home, sessions, want, *, paths):
+        read.append((want, [str(p) for p in paths]))
+        return texts(home, sessions, want, paths=paths)
+
+    monkeypatch.setattr(tasks.claude_code, "steer_texts", steer_texts)
+    src = FakeSource(_cfg(tmp_path, label_mature_outcomes=True), steers, eps, local_context=True)
+    reqs = tasks.units("soft_outcome", src, NOW - timedelta(days=14), NOW)
+    # every steer of the session is asked for, also the one after the episode
+    assert read == [({s["event_id"] for s in steers[:2]}, [str(log)])]
+    assert [r.unit_id for r in reqs] == ["e1"]
+    assert reqs[0].facts["last_steers"] == ["look into the queue"]
+    assert reqs[0].facts["last_agent_reply"] == "the queue is idle"
+
+
 def test_work_category_bounds_shared_session_prompts_activity_and_reply(tmp_path, monkeypatch):
     t0 = DAY1.replace(minute=0)
     _claude_log(tmp_path, "s1", [("u1", "plan the export"), ("u2", "fix the crash")])
