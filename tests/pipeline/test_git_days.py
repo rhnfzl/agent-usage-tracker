@@ -1156,6 +1156,7 @@ def test_moved_deleted_and_damaged_clones_match_a_full_scan(world, scans):
     assert scans.logs() == 0
     shutil.move(projects / "demo_fn_tool", projects / "other")  # the name no longer matches the rule
     assert (scans.logs(), scans.logs()) == (1, 0)
+    (projects / "app-wt" / ".git").unlink()      # git hides it on Windows, where a hidden file cannot be overwritten
     (projects / "app-wt" / ".git").write_text("gitdir: " + str(world / "nowhere"))
     assert scans.logs() == 0
     outside = world / "outside"
