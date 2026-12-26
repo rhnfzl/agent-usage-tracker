@@ -5,7 +5,7 @@ from __future__ import annotations
 import time
 
 from agent_usage_tracker.redact import PATTERNS
-from agent_usage_tracker.redact import clean_text
+from agent_usage_tracker.redact import clean_text, redact, redacted_may_contain
 
 
 def test_redaction_each_pattern() -> None:
@@ -41,6 +41,11 @@ def test_redaction_each_pattern() -> None:
         assert secret not in out, (name, out)
         assert out.startswith("Fix login - ") and "[redacted]" in out, (name, out)
     assert names == set(samples) - {"long_hex", "long_base64"} | {"long_run"}, names
+    for name, pattern, replacement in PATTERNS:
+        # Exact search relies on this: a redaction only removes text and inserts the marker.
+        text = "Fix login - " + samples.get(name, samples["long_hex"])[0] + " (tail)"
+        out, count = pattern.subn(replacement, text)
+        assert count and all(part in text for part in out.split("[redacted]")), (name, out)
     assert clean_text("A plain editor title") == "A plain editor title"
     assert len(clean_text("word " * 200)) == 300
 
@@ -121,3 +126,13 @@ def test_quoted_values_stay_fast() -> None:
                 'password=" ' * 50_000):
         clean_text(run)
     assert time.monotonic() - start < 10
+
+
+def test_a_needle_ruled_out_before_redaction_is_never_in_the_redacted_text() -> None:
+    for text in ('say password="two words" now', "at https://me:pw@host/x", '{"token": "a b", "k": 1}',
+                 "\u0130stanbul stra\u00dfe a.b@example.test \ufb01n", "token=[redacted] end", ""):
+        out = redact(text).casefold()
+        for start in range(len(out)):
+            for end in range(start + 1, len(out) + 1):
+                assert redacted_may_contain(text, out[start:end]), (text, out[start:end])
+    assert not redacted_may_contain("ordinary cache output", "timeout")

@@ -14,7 +14,7 @@ from typing import Any, Literal
 
 from ..config import AutError
 from ..event import parse_ts
-from ..redact import redact
+from ..redact import redact, redacted_may_contain
 from .evidence import event_links
 from .ranked_search import DEFAULT_SEARCH_MODE, RankedSearch, SearchMode, WordSearchUnavailable, words
 from .semantic_search import Embedder, SemanticUnavailable
@@ -409,6 +409,10 @@ class Evidence:
                 scanned += 1
                 event = events[position]
                 if not matches(event):
+                    continue
+                # Redacting is far slower than this check, and a rare phrase visits thousands of events.
+                # An argument path searches decoded JSON, which the captured text does not show.
+                if needle and pointer is None and not redacted_may_contain(event.get("text", ""), needle):
                     continue
                 result = hit(key, row, event)
                 if result is None:
