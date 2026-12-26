@@ -55,7 +55,9 @@ def run(cfg: Config, args: argparse.Namespace) -> None:
         if path == "/improvement" and has_evidence:
             try:
                 evidence = Store(improvement_root, read_only=True)
-                return report_card.to_html(report_card.build(evidence, zone=ledger_zone(cfg))).encode()
+                with evidence.reading_once():
+                    card = report_card.build(evidence, zone=ledger_zone(cfg))
+                return report_card.to_html(card).encode()
             except (AutError, OSError, ValueError):
                 return b"<p>Private improvement evidence is unreadable.</p>"
         if not path.startswith("?") or len(path) > 1024:

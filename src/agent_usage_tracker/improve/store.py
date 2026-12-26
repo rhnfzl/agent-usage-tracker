@@ -10,6 +10,8 @@ import subprocess
 import time
 from _thread import start_new_thread
 from collections import Counter
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from functools import lru_cache, partial
 from pathlib import Path
@@ -31,6 +33,7 @@ class Store:
     def __init__(self, root: Path, *, read_only: bool = False) -> None:
         self.root = root.expanduser().resolve()
         self.read_only = read_only
+        self._kept: dict[tuple[str, str], dict[str, Any]] | None = None
         marker = self.root / ".aut-improve"
         if read_only:
             if not self.root.is_dir() or not marker.is_file():
@@ -68,22 +71,54 @@ class Store:
         path = self.path(kind, key)
         with _locked(self.root / "write"):
             if path.exists():
-                self.get(kind, key)
+                self._read(kind, key)       # the file itself, also inside reading_once()
             else:
                 path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
                 atomic_write_text(path, canonical(value) + "\n")
         return key
 
+    @contextmanager
+    def reading_once(self) -> Iterator[None]:
+        """Inside the block each record is read and checked once. The caller must not change a
+        record it got, because the next reader gets the same object."""
+        self._kept = {}
+        try:
+            yield
+        finally:
+            self._kept = None
+
     def get(self, kind: str, key: str) -> dict[str, Any]:
+        if self._kept is not None and (kind, key) in self._kept:
+            return self._kept[kind, key]
+        value = self._read(kind, key)
+        if self._kept is not None and kind != "sessions":   # sessions are too large to keep
+            self._kept[kind, key] = value
+        return value
+
+    def _read(self, kind: str, key: str) -> dict[str, Any]:
         path = self.path(kind, key)
         try:
-            value = json.loads(path.read_text(encoding="utf-8"))
-            valid = isinstance(value, dict) and digest(value) == key
+            with path.open("rb") as stream:
+                raw = stream.read()
+            value = json.loads(raw.decode("utf-8"))
+            # put() stored the hashed text plus a newline. A reformatted equal record still opens.
+            valid = isinstance(value, dict) and (
+                hashlib.sha256(raw.rstrip()).hexdigest() == key or digest(value) == key)
         except (OSError, TypeError, ValueError) as exc:
             raise AutError("improve: private record is missing or invalid") from exc
         if not valid:
             raise AutError("improve: private record changed; refusing to continue")
         return value
+
+    def session_agent(self, key: str) -> Any:
+        """The agent a session names, from its first bytes and without the hash check.
+        `agent` is the first field of a stored session; any other shape gets a full get()."""
+        try:
+            with self.path("sessions", key).open("rb") as stream:
+                found = re.match(rb'\{"agent": "([a-z0-9_]+)"', stream.read(100))
+        except OSError:
+            found = None
+        return found[1].decode() if found else self.get("sessions", key).get("agent")
 
     def keys(self, kind: str) -> list[str]:
         self.path(kind, "0" * 64)
