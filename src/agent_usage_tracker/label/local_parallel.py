@@ -17,6 +17,7 @@ import time
 from typing import Any, Callable
 
 from ..config import config_path
+from ..workers import end_with_parent
 from .backends import BackendUnavailable, make_backend
 from .core import Choice, Request
 from .local import _number, combine, score_member
@@ -108,6 +109,7 @@ def memory_headroom() -> tuple[int, float]:
 
 
 _STOP: Any = None
+_SCORING = threading.Lock()     # held while this worker has a model to close
 
 
 def _initialize(stop: Any) -> None:
@@ -115,6 +117,12 @@ def _initialize(stop: Any) -> None:
     _STOP = stop
     for signum in (signal.SIGTERM, signal.SIGINT):
         signal.signal(signum, lambda *_args: stop.set())
+
+    def finish() -> None:
+        stop.set()
+        _SCORING.acquire()      # score_member sees the stop and closes its model first
+
+    end_with_parent(finish)
 
 
 def _member(
@@ -137,7 +145,8 @@ def _member(
         )
 
     try:
-        return index, score_member(member, requests, deadline, factory, _STOP.is_set)
+        with _SCORING:
+            return index, score_member(member, requests, deadline, factory, _STOP.is_set)
     except BaseException:
         _STOP.set()
         raise
