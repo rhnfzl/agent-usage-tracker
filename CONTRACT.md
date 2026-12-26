@@ -673,7 +673,7 @@ source's last complete date range. Successful reads accumulate without counting 
 The cache uses the repository salt and binds the author policy, exclusions, start date and time zone.
 Restore the cache and salt together. Policy changes require a deliberate full-source reset.
 
-The cache also keeps the commits of each local object store under a salted digest of its path and
+The cache also keeps the commits of each object store under a salted digest of its path and
 its refs: every file under `refs`, packed refs or reftable, each worktree's `HEAD` and own refs, the
 shallow list, grafts, the config, and the names of its packs. While the digest stays the same, a run
 takes the kept commits and starts no git for that store. It counts as read, also for `complete` and
@@ -683,7 +683,15 @@ failed, gave a warning, or ended with a different digest than it began with.
 Unchanged refs name the same commits, so losing objects cannot make kept counts wrong. A lost or added
 pack makes git read the store again, and a failed read then makes the run partial. A lost loose object,
 or damage inside a pack, is not noticed until a ref or a pack changes. `--allow-lower` ignores the kept
-stores and reads everything. Remote sources are always read in full.
+stores and reads everything.
+
+A remote source follows the same rules over at most two `ssh` calls that share one time limit. The first
+finds the clones and returns a `cksum` line for each of those files, with paths and pack names but no
+contents, and starts no git for a store. The second reads only the stores that are new or changed, then
+takes the checksums again. It is skipped when there are none. A `cksum` is 32 bits plus the size, so a
+changed ref is missed about once in four billion changes, until the next change in that store. If either
+call fails, the source counts as unread: nothing from it is used, and the stores kept for it stay for
+the next run, as they do while it is skipped.
 
 Partial reads may insert positive counts, with `complete = false`. They never invent zero days,
 lower earlier counts, or downgrade an unchanged complete count. A same-count completeness upgrade

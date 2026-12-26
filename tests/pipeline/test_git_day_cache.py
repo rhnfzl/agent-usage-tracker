@@ -76,9 +76,12 @@ def test_cache_rejects_damaged_or_unsalted_stores_and_takes_an_older_file(tmp_pa
     path = tmp_path / 'cache.json'
     path.write_text(json.dumps(empty_cache('a' * 64)))      # written before stores were kept
     assert 'stores' not in load_cache(path, 'a' * 64)
-    good = {**empty_cache('a' * 64), 'stores': {'b' * 64: {'d' * 64: '2026-11-01'}}}
+    kept = {'b' * 64: {'d' * 64: '2026-11-01'}}
+    good = {**empty_cache('a' * 64), 'stores': kept, 'remote_stores': {'c' * 64: kept}}
     path.write_text(json.dumps(good))
     assert load_cache(path, 'a' * 64) == good
-    path.write_text(json.dumps({**good, 'stores': stores}))
-    with pytest.raises(ValueError):
-        load_cache(path, 'a' * 64)
+    for damaged in ({'stores': stores}, {'remote_stores': {'c' * 64: stores}},
+                    {'remote_stores': {'raw host': {}}}, {'remote_stores': []}):
+        path.write_text(json.dumps({**good, **damaged}))
+        with pytest.raises(ValueError):
+            load_cache(path, 'a' * 64)

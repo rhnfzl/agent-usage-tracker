@@ -1,5 +1,5 @@
 """Keep verified commits when a machine is offline, using private salted identities, and the commits
-of each local object store so that only stores whose refs changed are read again."""
+of each object store so that only stores whose refs changed are read again."""
 
 from __future__ import annotations
 
@@ -33,6 +33,7 @@ class Cache(TypedDict):
     sources: dict[str, SourceState]
     baseline_sources: list[str]
     stores: NotRequired[dict[str, dict[str, str]]]      # salted store state -> its commits' days
+    remote_stores: NotRequired[dict[str, dict[str, dict[str, str]]]]    # the same, per remote source
 
 
 @dataclass
@@ -128,11 +129,12 @@ def store_state(common: str) -> str | None:
 
 @dataclass(slots=True)
 class StoreMemory:
-    """The last run's commits of each local store, and this run's, all under salted keys."""
+    """The last run's commits of each store of a source, and this run's, all under salted keys."""
     key: Callable[[str], str]
     known: dict[str, dict[str, str]]
     kept: dict[str, dict[str, str]] = field(default_factory=dict)
     commits: dict[str, date] = field(default_factory=dict)
+    remotes: dict[str, dict[str, dict[str, str]]] = field(default_factory=dict)     # known, per source
 
     def take(self, state: str | None, days: dict[str, str]) -> None:
         if state is not None:
@@ -179,13 +181,15 @@ def load_cache(path: Path, key_id: str, *, reset: bool = False) -> Cache:
             if first is not None:
                 _require(date.fromisoformat(first) <= date.fromisoformat(last))
             _require(datetime.fromisoformat(source['attempted_at']).utcoffset() is not None)
-        stores = raw.get('stores', {})          # a file from before stores were kept has none
-        _require(isinstance(stores, dict))
-        for key, days in stores.items():
-            _require(_key(key) and isinstance(days, dict))
-            for commit, value in days.items():
-                _require(_key(commit) and isinstance(value, str))
-                date.fromisoformat(value)
+        remotes = raw.get('remote_stores', {})  # a file from before stores were kept has none
+        _require(isinstance(remotes, dict) and all(map(_key, remotes)))
+        for stores in (raw.get('stores', {}), *remotes.values()):
+            _require(isinstance(stores, dict))
+            for key, days in stores.items():
+                _require(_key(key) and isinstance(days, dict))
+                for commit, value in days.items():
+                    _require(_key(commit) and isinstance(value, str))
+                    date.fromisoformat(value)
     except (OSError, ValueError, KeyError, TypeError) as exc:
         raise ValueError('Git identity cache is unreadable, corrupt, or uses another salt/policy') from exc
     return cast(Cache, raw)
