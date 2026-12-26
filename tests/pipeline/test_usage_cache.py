@@ -559,5 +559,5 @@ def test_a_later_chunk_does_not_pass_its_first_line_off_as_the_file_s(tmp_path):
     lines, _off = _util.read_new_lines(str(path), off)
     bound = datetime(2026, 6, 15, tzinfo=timezone.utc)
     cur = {}
-    codex._prepare_import(str(path), cur, off, lines, None, {"s": bound})
+    codex._prepare_import(str(path), cur, off, lines[0], None, {"s": bound})
     assert cur["import_checked"] == bound.isoformat()
