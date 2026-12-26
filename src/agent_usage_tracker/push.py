@@ -245,20 +245,35 @@ def _write_activities(cur: Any, rows: list[dict[str, Any]]) -> list[dict[str, An
             ordinary.append(row)
     if ordinary:
         cur.executemany(_ACTIVITY_SQL, [_params(row, ACTIVITY_COLUMNS) for row in ordinary])
-    for row in sorted(snapshots, key=lambda r: r["event_id"]):
+    if not snapshots:
+        return deferred
+    snapshots.sort(key=lambda r: r["event_id"])
+    ids = [row["event_id"] for row in snapshots]
+    # Whole batches, not one row at a time: each statement waits for a network round trip.
+    # Locks are taken in event_id order, so two writers cannot deadlock.
+    cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(id, 0)) "
+                "FROM unnest(%s::text[]) AS u(id)", (ids,))
+    # A second statement, so that it sees what the previous lock holder committed.
+    # Match event_id alone because older Pi snapshots used the turn's end timestamp.
+    cur.execute("SELECT event_id, ts, agent, kind, attrs FROM agents.activity_event "
+                "WHERE event_id = ANY(%s)", (ids,))
+    stored: dict[str, list[list[Any]]] = {}
+    for event_id, *found in cur.fetchall():
+        stored.setdefault(event_id, []).append(found)
+    inserts, updates = [], []
+    for row in snapshots:
         _revision_sources(row["attrs"])
-        cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (row["event_id"],))
-        # Match event_id alone because older Pi snapshots used the turn's end timestamp.
-        cur.execute("SELECT ts, agent, kind, machine, attrs FROM agents.activity_event "
-                    "WHERE event_id=%s", (row["event_id"],))
-        existing = cur.fetchall()
+        existing = stored.get(row["event_id"])
         if not existing:
-            cur.executemany(_ACTIVITY_SQL, [_params(row, ACTIVITY_COLUMNS)])
+            inserts.append(_params(row, ACTIVITY_COLUMNS))
+            # A repeated event_id later in this batch must compare with this row.
+            stored[row["event_id"]] = [[row["ts"], row["agent"], row["kind"], row["attrs"]]]
             continue
-        for ts, agent, kind, machine, attrs in existing:
+        for _, agent, kind, _ in existing:
             if (agent, kind) != (row["agent"], row["kind"]):
                 raise DeliveryError("turn snapshot event identity conflicts with an existing row")
-        for ts, agent, kind, machine, attrs in existing:
+        for found in existing:
+            ts, _, _, attrs = found
             if attrs != row["attrs"] and _snapshot_covers(attrs, row["attrs"]):
                 if can_update is None:
                     cur.execute("SELECT has_column_privilege(current_user, "
@@ -267,9 +282,13 @@ def _write_activities(cur: Any, rows: list[dict[str, Any]]) -> list[dict[str, An
                 if not can_update:
                     deferred.append(row)
                     break
-                cur.execute("UPDATE agents.activity_event SET attrs=%s::jsonb "
-                            "WHERE event_id=%s AND ts=%s",
-                            (json.dumps(row["attrs"], sort_keys=True), row["event_id"], ts))
+                updates.append((json.dumps(row["attrs"], sort_keys=True), row["event_id"], ts))
+                found[3] = row["attrs"]
+    if inserts:
+        cur.executemany(_ACTIVITY_SQL, inserts)
+    if updates:
+        cur.executemany("UPDATE agents.activity_event SET attrs=%s::jsonb "
+                        "WHERE event_id=%s AND ts=%s", updates)
     return deferred
 
 

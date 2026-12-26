@@ -18,25 +18,35 @@ class Cursor:
         self.updates = []
         self.inserts = []
         self.locks = []
+        self.statements = 0
 
     def execute(self, sql, params):
+        self.statements += 1
         if not self.can_update and ("FOR UPDATE" in sql or sql.startswith("UPDATE")):
             raise AssertionError("INSERT+SELECT role cannot execute privileged SQL")
         if "advisory" in sql:
-            self.locks.append(params)
-        elif sql.startswith("UPDATE"):
-            self.updates.append((sql, params))
+            self.locks.extend(params[0])
+        elif "ANY(" in sql:
+            self.read_ids = params[0]
         elif "has_column_privilege" in sql:
             self.privilege_checks += 1
 
     def fetchall(self):
-        return self.existing
+        # One stored history, given as (ts, agent, kind, machine, attrs), under the first id read.
+        return [(self.read_ids[0], ts, agent, kind, attrs)
+                for ts, agent, kind, _machine, attrs in self.existing]
 
     def fetchone(self):
         return (self.can_update,)
 
     def executemany(self, sql, params):
-        self.inserts.extend(params)
+        self.statements += 1
+        if sql.startswith("UPDATE"):
+            if not self.can_update:
+                raise AssertionError("INSERT+SELECT role cannot execute privileged SQL")
+            self.updates.extend((sql, row) for row in params)
+        else:
+            self.inserts.extend(params)
 
 
 @pytest.mark.parametrize("old_sources,new_sources,old_calls,new_calls,allowed", [
@@ -104,6 +114,36 @@ def test_snapshot_identity_collision_fails_closed():
     row = replace(_act(), kind="turn", attrs={"revision_sources": ["a"]})
     with pytest.raises(push.DeliveryError, match="identity"):
         push._write_activities(cur, [asdict(row)])
+
+
+def _turn(event_id, calls, sources, **changes):
+    return asdict(replace(_act(), event_id=event_id, kind="turn", attrs={
+        "tool_calls": calls, "tool_errors": 0, "revision_sources": sources}, **changes))
+
+
+def test_statements_do_not_grow_with_the_batch():
+    """Each statement is a network round trip: the row-by-row loop made 1,500 of them here."""
+    cur = Cursor([])
+    push._write_activities(cur, [_turn(f"turn{i:03}", 1, ["a"]) for i in reversed(range(500))])
+    assert cur.statements == 3                          # lock, read, insert
+    assert cur.locks == [f"turn{i:03}" for i in range(500)]    # one order for every writer
+    assert len(cur.inserts) == 500
+
+
+def test_a_repeated_event_id_compares_with_the_row_before_it():
+    cur = Cursor([])
+    push._write_activities(cur, [_turn("t", 1, ["a"]), _turn("t", 3, ["a", "b"], ts="later"),
+                                 _turn("t", 2, ["a", "b"])])
+    assert [row[1] for row in cur.inserts] == [_act().ts]
+    [(_, (attrs, event_id, ts))] = cur.updates
+    assert (json.loads(attrs)["tool_calls"], event_id, ts) == (3, "t", _act().ts)
+
+
+def test_an_invalid_snapshot_stops_the_batch_before_any_write():
+    cur = Cursor([])
+    with pytest.raises(push.DeliveryError, match="revision source"):
+        push._write_activities(cur, [_turn("a", 1, ["a"]), _turn("b", 1, [])])
+    assert not cur.inserts and not cur.updates
 
 
 def test_plain_activity_stays_insert_only():
