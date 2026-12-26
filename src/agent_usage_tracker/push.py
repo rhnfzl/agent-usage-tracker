@@ -246,7 +246,7 @@ def _write_activities(cur: Any, rows: list[dict[str, Any]]) -> list[dict[str, An
     if ordinary:
         cur.executemany(_ACTIVITY_SQL, [_params(row, ACTIVITY_COLUMNS) for row in ordinary])
     if not snapshots:
-        return deferred
+        return []
     snapshots.sort(key=lambda r: r["event_id"])
     ids = [row["event_id"] for row in snapshots]
     # Whole batches, not one row at a time: each statement waits for a network round trip.
