@@ -14,6 +14,8 @@ Each rule is here because the same mistake came back in real sessions and a case
   what changes for the users, how it works, what can go wrong, and the choices still open. Leave out the code, the
   test list, and the options you dropped. They can ask for more.
 - When you name a setting, key, tool or label, say in the same sentence what it is: "the password of the mail server (`NAME`)".
+- Before you say that something is open, missing or not done, check the code, all branches and the open pull requests,
+  not only a to-do list or the current branch. Say where unmerged work is.
 - In a list of open work, say for each item who does it: the person or you.
 - When the person says they do not understand something, look up the facts behind it in the project first. Then say it
   again in new words, starting with what it means for them.
