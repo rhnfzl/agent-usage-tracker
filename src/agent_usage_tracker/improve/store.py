@@ -77,7 +77,7 @@ class Store:
         path = self.path(kind, key)
         with _locked(self.root / "write"):
             if path.exists():
-                self.get(kind, key)
+                self._read(kind, key)       # the file itself, also inside reading_once()
             else:
                 path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
                 atomic_write_text(path, canonical(value) + "\n")
@@ -96,6 +96,12 @@ class Store:
     def get(self, kind: str, key: str) -> dict[str, Any]:
         if self._kept is not None and (kind, key) in self._kept:
             return self._kept[kind, key]
+        value = self._read(kind, key)
+        if self._kept is not None and kind != "sessions":   # sessions are too large to keep
+            self._kept[kind, key] = value
+        return value
+
+    def _read(self, kind: str, key: str) -> dict[str, Any]:
         path = self.path(kind, key)
         try:
             with path.open("rb") as stream:
@@ -108,8 +114,6 @@ class Store:
             raise AutError("improve: private record is missing or invalid") from exc
         if not valid:
             raise AutError("improve: private record changed; refusing to continue")
-        if self._kept is not None and kind != "sessions":   # sessions are too large to keep
-            self._kept[kind, key] = value
         return value
 
     def session_agent(self, key: str) -> Any:

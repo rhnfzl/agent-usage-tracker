@@ -696,7 +696,8 @@ connection or a model call. Open the captured attempt through its case link. Pre
 never an instruction to execute. Answers are saved at once; Ctrl-C also ends a sitting safely.
 
 Only complete, unclipped stored attempts that meet the enabled rubric's requirements enter the
-queue. Existing labels exclude the same evidence, including copied cases, for that rubric version.
+queue. Cases saved in an older format, without the fields that identify their evidence, are left out.
+Existing labels exclude the same evidence, including copied cases, for that rubric version.
 The order favors model failures, split votes, then error-triggered cases. One ordinary control
 follows every four priority items while controls remain. This sample measures agreement on selected
 cases, not the failure frequency across all work. Model answers stay hidden during labelling.
@@ -708,6 +709,11 @@ history, never counts as human unknown, and allows that evidence to appear again
 an older rubric version remain history and do not qualify a newer version.
 If the answer record saves but its journal entry fails, the terminal reports that failure.
 The page still acknowledges the saved answer, so undo remains available.
+
+The page checks the hash of each record when it first reads it and then keeps the record in memory
+until the sitting ends. Source sessions are the exception: each use reads and checks them again. A record
+that another process adds is seen at the next answer. A record that is damaged during the
+sitting is noticed by the next command that reads it.
 
 At the end, AUT saves a `qualifications` record. It compares the latest human answer per evidence
 with the latest judgment for that case and rubric version. Legacy judgments map to version 1

@@ -253,6 +253,8 @@ def test_records_are_kept_only_inside_a_reading_once_block(tmp_path):
         for kind, key in (("cases", case), ("sessions", session)):
             store.path(kind, key).write_text("{}")
         assert store.get("cases", case) == {"n": 1}
+        with pytest.raises(AutError, match="changed"):
+            store.put("cases", {"n": 1})        # a write checks the file, not the kept record
         store.get("sessions", session)          # large records are never kept
     with pytest.raises(AutError, match="changed"):
         store.get("cases", case)

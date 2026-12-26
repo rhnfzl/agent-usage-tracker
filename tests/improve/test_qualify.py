@@ -6,7 +6,9 @@ import threading
 import urllib.error
 import urllib.parse
 import urllib.request
+from contextlib import contextmanager
 from dataclasses import replace
+from itertools import count
 
 import pytest
 
@@ -379,3 +381,133 @@ def test_saving_one_label_does_not_scan_other_unlabelled_cases(tmp_path, monkeyp
     monkeypatch.setattr(store, "get", read)
     label = qualify.save(store, RUBRIC, chosen, "fail")
     assert get("human_labels", label)["case_id"] == chosen
+
+
+@pytest.mark.parametrize("missing", ["events", "coverage", "omitted_task_events"])
+def test_a_case_in_an_older_format_does_not_stop_the_queue(tmp_path, monkeypatch, missing):
+    store = Store(tmp_path / "store")
+    good = [case(store, "good" + str(i)) for i in range(2)]
+    row = store.get("cases", case(store, "old"))
+    store.path("cases", digest(row)).unlink()
+    old = store.put("cases", {name: value for name, value in row.items() if name != missing})
+    items = [r for r in rubric.load() if "outputs" not in r.requires]
+    monkeypatch.setattr(judge, "_rubrics", lambda: items)
+    for item in items:
+        assert old not in [r["case_id"] for r in qualify.queue(store, item)]
+    assert {r["case_id"] for r in qualify.queue(store, RUBRIC)} == set(good)
+    with pytest.raises(AutError, match="eligible case"):
+        qualify.save(store, RUBRIC, old, "pass")
+    assert not store.keys("human_labels")
+
+
+@pytest.mark.parametrize("damage,error", [
+    (lambda path: path.write_text("{}"), "changed"), (lambda path: path.write_text("{"), "invalid")])
+def test_a_damaged_case_still_stops_the_page(tmp_path, monkeypatch, damage, error):
+    store = Store(tmp_path / "store")
+    damage(store.path("cases", case(store, "damaged")))
+    monkeypatch.setattr(qualify.gold, "serve", lambda *a, **kw: pytest.fail("page opened"))
+    with pytest.raises(AutError, match=error):
+        qualify.review(store, RUBRIC.id, open_browser=False)
+
+
+@contextmanager
+def sitting(store, item):
+    """The label page of one rubric. Yields its URL and, after the block, the final report."""
+    ready, box = threading.Event(), {}
+
+    def on_ready(url):
+        box["url"] = url
+        ready.set()
+
+    def serve():
+        box["result"] = qualify.review(store, item.id, open_browser=False, on_ready=on_ready)
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    assert ready.wait(5)
+    try:
+        yield box
+    finally:
+        request(box["url"], {"a": ":quit"})
+        thread.join(5)
+    assert not thread.is_alive()
+
+
+def labelled_store(root, item, monkeypatch):
+    """Six judged cases, with attached outputs when the rubric reads them."""
+    store = Store(root)
+    monkeypatch.setattr(judge, "_rubrics", lambda: [item, RUBRIC] if item != RUBRIC else [RUBRIC])
+    ticks = count()
+    monkeypatch.setattr(qualify, "_now", lambda: f"2026-11-21T12:00:{next(ticks):02d}+00:00")
+    for index in range(6):
+        key = case(store, str(index), "control")
+        judgment(store, key, ("pass", "fail")[index % 2])
+        if "outputs" in item.requires:
+            attach(store, key, "2026-11-20T00:00:00+00:00")
+    return store
+
+
+def attach(store, key, stamp):
+    return store.put("case_outputs", {
+        "case_id": key, "session_snapshot": store.get("cases", key)["session_snapshot"],
+        "checked_at": stamp, "patch": "+line"})
+
+
+@pytest.mark.parametrize("name", ["completion_supported", "code_quality"])
+def test_a_sitting_reads_each_record_once_and_saves_the_same(tmp_path, monkeypatch, opened, name):
+    item = next(r for r in rubric.load() if r.id == name)
+    answers = ("pass", "fail", "unknown")
+
+    # The same answers without the page read every record from disk each time.
+    plain = labelled_store(tmp_path / "plain", item, monkeypatch)
+    ids = [r["case_id"] for r in qualify.queue(plain, item)]
+    assert len(ids) == 6
+    for key, answer in zip(ids, answers):
+        qualify.save(plain, item, key, answer)
+    qualify.save(plain, item, ids[2], None)
+    expected = qualify.run(plain, item.id)
+    assert max(n for (kind, _), n in opened.items() if kind == "judgments") > 5
+
+    store = labelled_store(tmp_path / "page", item, monkeypatch)
+    kept, run = {}, qualify.run
+    monkeypatch.setattr(qualify, "run", lambda *args: [run(*args), kept.update(store._kept)][0])
+    opened.clear()
+    with sitting(store, item) as page:
+        for key, answer in zip(ids, answers):
+            assert request(page["url"] + "/case/" + key)[0] == 200
+            assert request(page["url"], {"a": answer, "u": key})[0] == 303
+        assert request(page["url"], {"a": ":undo"})[0] == 303
+    assert page["result"] == {**expected, "answered": 2, "skipped": 0}
+    assert store.keys("human_labels") == plain.keys("human_labels")
+    assert judge.queued(store) == judge.queued(plain)
+
+    reads = {kind: {n for (k, _), n in opened.items() if k == kind}
+             for kind in ("cases", "judgments", "diagnoses", "rubric_snapshots", "human_labels")}
+    assert set(map(frozenset, reads.values())) == {frozenset({1})}
+    # No reader changed a shared record, and the store forgets them after the sitting.
+    assert len(kept) > 20 and all(digest(row) == key for (_, key), row in kept.items())
+    assert store._kept is None
+
+
+def test_a_sitting_sees_a_judgment_that_another_process_adds(tmp_path):
+    store = Store(tmp_path / "store")
+    for index in range(2):
+        case(store, str(index))
+    first, second = (r["case_id"] for r in qualify.queue(store, RUBRIC))
+    with sitting(store, RUBRIC) as page:
+        assert request(page["url"], {"a": "pass", "u": first})[0] == 303
+        assert judge.queued(store) == [first]
+        judgment(Store(store.root), first)
+        assert request(page["url"], {"a": "pass", "u": second})[0] == 303
+        assert judge.queued(store) == [second]
+    assert page["result"]["counts"]["supported_passes"] == page["result"]["counts"]["missing"] == 1
+
+
+def test_a_sitting_refuses_an_answer_when_another_process_adds_an_output(tmp_path, monkeypatch):
+    item = next(r for r in rubric.load() if r.id == "code_quality")
+    store = labelled_store(tmp_path / "store", item, monkeypatch)
+    first = qualify.queue(store, item)[0]["case_id"]
+    with sitting(store, item) as page:
+        attach(Store(store.root), first, "2026-11-21T00:00:00+00:00")
+        assert request(page["url"], {"a": "pass", "u": first})[0] == 500
+    assert not store.keys("human_labels")

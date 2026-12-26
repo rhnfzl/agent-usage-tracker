@@ -4,7 +4,6 @@ import json
 import os
 from collections import Counter
 from datetime import date
-from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -291,21 +290,6 @@ def test_cli_existing_store_leaves_support_files_untouched(tmp_path, capsys):
     cli.main(["improve", "--root", str(store.root), "report-card", "--format", "json"])
     assert json.loads(capsys.readouterr().out)["days"] == 28
     assert [(p.read_bytes(), p.stat().st_mtime_ns) for p in support] == before
-
-
-@pytest.fixture
-def opened(monkeypatch):
-    """How often each record file is opened."""
-    count: Counter[tuple[str, str]] = Counter()
-    real = Path.open
-
-    def counted(path, *args, **kwargs):
-        if path.suffix == ".json":
-            count[path.parent.name, path.stem] += 1
-        return real(path, *args, **kwargs)
-
-    monkeypatch.setattr(Path, "open", counted)
-    return count
 
 
 def usage(tmp_path, *agents):
