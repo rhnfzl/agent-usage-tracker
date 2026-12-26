@@ -8,15 +8,17 @@ import re
 import tempfile
 from collections import Counter
 from collections.abc import Callable, Iterator, Mapping
+from contextlib import suppress
 from itertools import islice, zip_longest
 from pathlib import Path
 from typing import Any, Literal
 
 from ..config import AutError
 from ..event import parse_ts
-from ..redact import redact
+from ..redact import redact, redacted_may_contain
 from .evidence import event_links
-from .ranked_search import DEFAULT_SEARCH_MODE, RankedSearch, SearchMode, WordSearchUnavailable, words
+from .ranked_search import (DEFAULT_SEARCH_MODE, MAX_EVENTS, TOO_LARGE, RankedSearch, SearchMode,
+                            WordSearchUnavailable, words)
 from .semantic_search import Embedder, SemanticUnavailable
 from .setup_git import COMMIT_ID
 from .store import Store, canonical, digest
@@ -30,6 +32,9 @@ PAGE_SIZE = 100
 READ_OPERATIONS = ("describe", "list_sessions", "search", "session", "event", "context",
                    "compare", "commits", "case", "ordinary_work", "retries")
 SEARCH_BUDGET = 10_000
+# Large audits hold 1.2 to 2 KB per event, 1.5 KB in the middle. Counting reads every session
+# once more, so skip it for smaller scopes. A wrong guess costs time, never a different answer.
+COUNT_FIRST_BYTES = MAX_EVENTS * 1_500
 IDENTITY = re.compile(r"[a-f0-9]{64}")
 EVENT_METADATA = ("id", "kind", "status", "timestamp", "line", "byte_offset", "truncated")
 EVENT_KINDS = {"prompt", "call", "result", "reply", "boundary", "compaction", "tool_gap"}
@@ -133,6 +138,14 @@ class Evidence:
                      "text_source": "captured_full"}
                     if event["id"] in original else event for event in row["events"]]
         return output
+
+    def _snapshot_bytes(self, keys: list[str]) -> int:
+        assert self.store is not None
+        size = 0
+        with suppress(AutError, OSError):  # Reading the sessions reports a missing record.
+            for key in keys:
+                size += self.store.path("sessions", key).stat().st_size
+        return size
 
     def _summary(self, row: dict[str, Any]) -> dict[str, Any]:
         result = {key: row[key] for key in ("id", "agent", "related_sessions")}
@@ -345,7 +358,21 @@ class Evidence:
             model = self._ranked.model_id if chosen in ("semantic", "hybrid") else None
             return digest([scope, query, chosen, group_by_session, model])[:24]
 
+        def too_many(observe_file: Callable[[Path], None]) -> bool:
+            total = 0
+            for _, _, row in sessions(0, with_text=False, observe_file=observe_file):
+                total += sum(map(matches, row["events"]))
+                if total > MAX_EVENTS:
+                    return True
+            return False
+
         def entries(observe_file: Callable[[Path], None]) -> Iterator[dict[str, Any]]:
+            # Counting is far cheaper than redacting 50,000 events only to discard them.
+            # An argument path can drop events later, so its count is not known here.
+            if (self.content == "redacted" and pointer is None
+                    and (self.bundled or self._snapshot_bytes(keys) > COUNT_FIRST_BYTES)
+                    and too_many(observe_file)):
+                raise WordSearchUnavailable(TOO_LARGE)
             for _, key, row in sessions(0, with_text=True, observe_file=observe_file):
                 for event in row["events"]:
                     if matches(event) and (candidate := hit(key, row, event)) is not None:
@@ -409,6 +436,10 @@ class Evidence:
                 scanned += 1
                 event = events[position]
                 if not matches(event):
+                    continue
+                # Redacting is far slower than this check, and a rare phrase visits thousands of events.
+                # An argument path searches decoded JSON, which the captured text does not show.
+                if needle and pointer is None and not redacted_may_contain(event.get("text", ""), needle):
                     continue
                 result = hit(key, row, event)
                 if result is None:

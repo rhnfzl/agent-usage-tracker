@@ -17,6 +17,7 @@ from datetime import date, datetime, timedelta, timezone, tzinfo
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from .errors import AutError
 from .state import warn_if_group_readable
 
 # Must name what collectors.REGISTRY names (a test asserts it): collectors import this module, so
@@ -40,10 +41,6 @@ DEFAULT_REPO_ROOTS = ("~/projects",)
 DEFAULT_GIT_DAYS_SINCE = date(2022, 2, 3)     # the public ledger's first day
 AW_CATEGORIES = ("editor", "terminal", "agent", "dev", "browser", "comms", "docs", "design",
                  "media", "other")
-
-
-class AutError(Exception):
-    """An error for the operator: main prints the message and exits 1, with no traceback."""
 
 
 def ledger_zone(cfg: Config) -> ZoneInfo:

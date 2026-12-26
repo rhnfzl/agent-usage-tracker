@@ -199,3 +199,62 @@ def test_audit_recent_window_keeps_complete_observed_attempt_eligible(tmp_path, 
     assert observed[0]["coverage"]["complete"]
     assert not observed[0]["coverage"]["session_complete"]
     assert observed[0]["coverage"]["prefix_omitted"]
+
+
+def test_a_stored_record_is_checked_by_its_own_bytes(tmp_path, monkeypatch):
+    store = Store(tmp_path / "private")
+    record = {"text": "café", "n": 1}
+    key = store.put("cases", record)
+    path = store.path("cases", key)
+    stored = path.read_bytes().rstrip()
+
+    def refuse(value):
+        raise AssertionError("the record was serialised again")
+
+    monkeypatch.setattr(improve_store, "digest", refuse)
+    for ending in (b"\n", b"\r\n", b""):
+        path.write_bytes(stored + ending)
+        assert store.get("cases", key) == record
+
+
+@pytest.mark.parametrize("change,error", [
+    (lambda raw: json.dumps(json.loads(raw), indent=2).encode(), None),
+    (lambda raw: raw.replace(b"1", b"2"), "changed"),
+    (lambda raw: raw[:-1] + b"X", "invalid"),
+    (lambda raw: raw.rstrip()[:-1], "invalid"),
+    (lambda raw: b"\xef\xbb\xbf" + raw, "invalid"),
+    (lambda raw: raw.replace(b"text", b"t\xffxt"), "invalid"),
+    (lambda raw: raw.decode().encode("utf-16"), "invalid"),
+    (lambda raw: b"", "invalid"),
+    (lambda raw: b"[]\n", "changed"),
+], ids=["reformatted", "value", "last-byte", "cut", "bom", "bad-utf8", "utf16", "empty", "list"])
+def test_an_edited_record_opens_only_when_its_content_is_equal(tmp_path, change, error):
+    store = Store(tmp_path / "private")
+    record = {"text": "same", "n": 1}
+    key = store.put("cases", record)
+    path = store.path("cases", key)
+    path.write_bytes(change(path.read_bytes()))
+    if error is None:
+        assert store.get("cases", key) == record
+    else:
+        with pytest.raises(AutError, match=error):
+            store.get("cases", key)
+
+
+def test_records_are_kept_only_inside_a_reading_once_block(tmp_path):
+    store = Store(tmp_path / "private")
+    case, session = store.put("cases", {"n": 1}), store.put("sessions", {"agent": "codex"})
+    assert store.get("cases", case) is not store.get("cases", case)
+    with pytest.raises(AutError, match="changed"), store.reading_once():
+        assert store.get("cases", case) is store.get("cases", case)
+        added = store.put("cases", {"n": 2})
+        assert added in store.keys("cases") and store.get("cases", added) == {"n": 2}
+        assert store.get("sessions", session) == {"agent": "codex"}
+        for kind, key in (("cases", case), ("sessions", session)):
+            store.path(kind, key).write_text("{}")
+        assert store.get("cases", case) == {"n": 1}
+        with pytest.raises(AutError, match="changed"):
+            store.put("cases", {"n": 1})        # a write checks the file, not the kept record
+        store.get("sessions", session)          # large records are never kept
+    with pytest.raises(AutError, match="changed"):
+        store.get("cases", case)

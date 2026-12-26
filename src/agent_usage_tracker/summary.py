@@ -13,7 +13,7 @@ from typing import Callable, Literal, Sequence, TypedDict
 
 from . import diagnostics
 from .collectors import REGISTRY
-from .collectors.usage_cache import usage_reads
+from .collectors.usage_cache import UsageWindow, usage_reads
 from .config import AutError, Config, ledger_zone
 from .event import UsageEvent, parse_ts
 from .pricing import default_price_path, read_price_snapshot
@@ -24,6 +24,11 @@ Group = Literal["agent", "model", "project"]
 GROUPS = ("agent", "model", "project")
 COUNTS = ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens",
           "reasoning_tokens", "total_tokens")
+# Copies of one event count once, by the first copy read, and their times can differ. Cached rows are
+# read this far around the window so that copies on both sides of its edge still meet.
+# shortcut: copies further apart than this can count in both periods, widen it if logs ever do that.
+COPY_DRIFT = timedelta(days=2)
+_CALENDAR = tuple(day.replace(tzinfo=timezone.utc) for day in (datetime.min, datetime.max))
 
 
 class Window(TypedDict):
@@ -157,7 +162,9 @@ def _source_usage(cfg: Config, name: str, window_start: datetime, window_end: da
     seen: set[str] = set()
     failed: set[str] = set()
     first = latest = None
-    with diagnostics.capture() as observed, usage_reads(partial(read_ahead, name, cfg)):
+    near = UsageWindow(max(window_start, _CALENDAR[0] + COPY_DRIFT) - COPY_DRIFT,
+                       min(window_end, _CALENDAR[1] - COPY_DRIFT) + COPY_DRIFT)
+    with diagnostics.capture() as observed, usage_reads(partial(read_ahead, name, cfg), window=near):
         try:
             for rows, advance in _one_shot_batches(name, cfg, {}, failed, {"usage"}):
                 for row in rows:
@@ -183,6 +190,10 @@ def _source_usage(cfg: Config, name: str, window_start: datetime, window_end: da
                 advance()
         except AutError:
             failed.add(name)
+    coverage["invalid_timestamps"] += near.invalid_timestamps
+    if near.first is not None and near.last is not None:
+        first = near.first if first is None else min(first, near.first)
+        latest = near.last if latest is None else max(latest, near.last)
     coverage["skipped_records"] = {key: count for key, count in observed.skipped.items()
                                    if key != "activity_errors"}
     if first is not None and latest is not None:
@@ -259,7 +270,8 @@ def build_summary(cfg: Config, agents: Sequence[str] | None = None, *, group_by:
     selected = tuple(dict.fromkeys(cfg.agents if agents is None else agents))
     # Collectors compute activity keys alongside usage. A disposable salt keeps that pass read-only.
     cfg = replace(cfg, agents=tuple(dict.fromkeys((*cfg.agents, *selected))),
-                  repo_key_salt="local-summary-unused-activity-key")
+                  repo_key_salt="local-summary-unused-activity-key",
+                  t3_activity_since=None)   # T3 links change sessions and human rows, never a count
     groups: dict[str | None, _Totals] = {}
     totals = _Totals()
     models: dict[str | None, PriceTally] = {}

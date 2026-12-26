@@ -8,11 +8,13 @@ import io
 import os
 import subprocess
 import tempfile
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
 
-from agent_usage_tracker import scan
+from agent_usage_tracker import repo_keys, scan
 from agent_usage_tracker.config import AutError, Config
 from agent_usage_tracker.repo_keys import RepoKeys
 from agent_usage_tracker.repo_keys import repo_identity
@@ -60,6 +62,25 @@ def test_repo_key_salt(monkeypatch) -> None:
             with contextlib.redirect_stderr(err):
                 assert RepoKeys(None).of("example.com/owner/repo") is None
             assert "too short" in err.getvalue()
+
+
+@pytest.mark.parametrize("create", [True, False])
+def test_threads_sharing_one_repo_keys_load_the_salt_once(tmp_path, monkeypatch, create) -> None:
+    """Two threads creating the salt file at once share one temp name and can lose the salt."""
+    monkeypatch.setenv("AUT_STATE", str(tmp_path / "state.json"))
+    loads: list[bool] = []
+    real = repo_keys._load_salt
+
+    def load(configured, create=True):
+        loads.append(create)
+        time.sleep(0.1)                                     # lets the other threads arrive
+        return real(configured, create)
+    monkeypatch.setattr(repo_keys, "_load_salt", load)
+    keys = RepoKeys(None, create=create)
+    with ThreadPoolExecutor(4) as pool:
+        got = set(pool.map(keys.of, ["github.com/o/r"] * 4))
+    assert loads == [create] and len(got) == 1 and (got != {None}) == create, (loads, got)
+    assert (tmp_path / "repo_key.salt").exists() == create   # a dry run creates nothing
 
 
 @pytest.mark.parametrize("corrupt", [b"\xff\xfe" * 40, b"short", b""])

@@ -134,6 +134,9 @@ def judgments(store: Store, rubric: Rubric) -> list[dict[str, Any]]:
 
 def _candidate(store: Store, rubric: Rubric, key: str, case: dict[str, Any],
                output: tuple[str, dict[str, Any]] | None) -> dict[str, Any] | None:
+    # The first record formats lack one of these fields, so their evidence has no identity.
+    if not {"events", "coverage", "omitted_task_events"} <= case.keys():
+        return None
     candidate = judge._input_case({**case, "case_id": key}, rubric, output)
     if judge._eligible(candidate) and rubrics.applies(rubric, case, output[1] if output else None):
         store.get("sessions", case["session_snapshot"])
@@ -277,21 +280,23 @@ def review(store: Store, rubric_id: str, *, limit: int = 30, open_browser: bool 
     if type(limit) is not int or not 1 <= limit <= 200:
         raise AutError("improve: label limit must be 1..200")
     rubric = _rubric(rubric_id)
-    cases = queue(store, rubric)[:limit]
-    reqs = {case["case_id"]: judge._request(case, rubric) for case in cases}
+    # Every answer checks all stored judgments again, so read each record once per sitting.
+    with store.reading_once():
+        cases = queue(store, rubric)[:limit]
+        reqs = {case["case_id"]: judge._request(case, rubric) for case in cases}
 
-    def case_view(case_id: str) -> bytes:
-        return Path(write_case_view(store, case_id)["path"]).read_bytes()
+        def case_view(case_id: str) -> bytes:
+            return Path(write_case_view(store, case_id)["path"]).read_bytes()
 
-    def save_answer(case_id: str, label: str | None) -> None:
-        save(store, rubric, case_id, label, outputs_id=next(
-            case.get("outputs_id") for case in cases if case["case_id"] == case_id))
+        def save_answer(case_id: str, label: str | None) -> None:
+            save(store, rubric, case_id, label, outputs_id=next(
+                case.get("outputs_id") for case in cases if case["case_id"] == case_id))
 
-    spec = gold.ReviewSpec(tuple(rubric.labels.items()), rubric.qualify["min_fail_labels"],
-                           {row["case_id"]: row["label"]
-                            for row in labels(store, rubric).values()},
-                           save_answer, case_view)
-    counts = gold.serve(rubric.id, reqs, zone="UTC", spec=spec, open_browser=open_browser,
-                        on_ready=on_ready)
-    _sync_queue(store)
-    return {**run(store, rubric_id), **counts}
+        spec = gold.ReviewSpec(tuple(rubric.labels.items()), rubric.qualify["min_fail_labels"],
+                               {row["case_id"]: row["label"]
+                                for row in labels(store, rubric).values()},
+                               save_answer, case_view)
+        counts = gold.serve(rubric.id, reqs, zone="UTC", spec=spec, open_browser=open_browser,
+                            on_ready=on_ready)
+        _sync_queue(store)
+        return {**run(store, rubric_id), **counts}

@@ -6,7 +6,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from agent_usage_tracker.collectors import t3, drain
+from agent_usage_tracker.collectors import REGISTRY, t3, drain
 from agent_usage_tracker.config import Config
 from agent_usage_tracker.event import ActivityEvent, CollectorUnavailable, EventSession, UsageEvent
 
@@ -522,6 +522,46 @@ def test_native_scan_refreshes_proof_for_newer_rows(tmp_path, monkeypatch):
     ]
     assert len(calls) == 2 and rows[0].session.session_id == "t3:app"
     c.close()
+
+
+def test_a_run_that_starts_during_the_link_read_is_read_again(tmp_path, monkeypatch):
+    during = []
+
+    def slow_read(cfg):
+        during.append(datetime.now(timezone.utc))
+        while datetime.now(timezone.utc) <= during[-1]:     # the read ends later, also on a coarse clock
+            pass
+        return {}
+
+    monkeypatch.setattr(t3, "native_bindings", slow_read)
+
+    def source(cfg, wm):
+        yield [UsageEvent("e", during[0].isoformat(), "claude_code", None, None)], lambda: None
+
+    for batches in drain(source, config(tmp_path), {}, "claude_code"):
+        list(batches)
+    assert len(during) == 2
+
+
+@pytest.mark.parametrize("name", REGISTRY)
+def test_links_are_read_only_for_collectors_t3_can_drive(tmp_path, monkeypatch, name):
+    reads = []
+    monkeypatch.setattr(t3, "native_bindings", lambda cfg: reads.append("bindings") or {})
+    monkeypatch.setattr(t3, "native_clients", lambda cfg, wm: reads.append("clients") or set())
+    row = UsageEvent("e", "2020-01-01T00:00:00Z", name, None, None)
+    passes = []
+
+    def source(cfg, wm):        # the second pass has a row, the third has none
+        passes.append(len(reads))
+        if len(passes) < 3:
+            yield [row], lambda: wm.update(step=len(passes))
+
+    for batches in drain(source, config(tmp_path), {}, name):
+        for _rows, ack in batches:
+            ack()
+    per_read = {"codex": 2, "claude_code": 1, "cursor_cli": 1}.get(name, 0)
+    assert passes == [per_read, per_read, 2 * per_read]     # eager once, then only for rows
+    assert len(reads) == 2 * per_read
 
 
 def test_bounded_reads_fail_degraded(tmp_path, monkeypatch):

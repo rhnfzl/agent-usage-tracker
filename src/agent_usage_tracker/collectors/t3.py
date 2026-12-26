@@ -35,6 +35,7 @@ _MAX_QUERY_BYTES = 16 * 1024 * 1024
 _PAGE = 500
 # T3 native driver -> the aut collector that logs that native session (Cursor SDK runs: cursor_cli).
 _DRIVERS = {"codex": "codex", "claudeAgent": "claude_code", "cursor": "cursor_cli"}
+NATIVE_COLLECTORS = frozenset(_DRIVERS.values())    # only their rows can match a binding
 # Proof comes from T3's own projection, written during the run. A message still unproved after
 # this long (an unsupported driver, a native ID shared by threads) will not be proved later, so
 # it is left out with a note instead of holding the source degraded for good.

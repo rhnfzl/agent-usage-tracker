@@ -18,9 +18,10 @@ import json
 import os
 import stat
 import sys
-import tempfile
 from pathlib import Path
 from typing import Any, Iterable, Iterator
+
+from .errors import AutError
 
 
 def state_path() -> Path:
@@ -28,6 +29,12 @@ def state_path() -> Path:
         return Path(os.environ["AUT_STATE"]).expanduser()
     base = os.environ.get("XDG_STATE_HOME", str(Path.home() / ".local" / "state"))
     return Path(base) / "agent-usage-tracker" / "state.json"
+
+
+def data_dir() -> Path:
+    """Where private data lives that never leaves this machine: labels, the improve store, advice."""
+    base = os.environ.get("XDG_DATA_HOME", str(Path.home() / ".local" / "share"))
+    return Path(base) / "aut"
 
 
 def _warn_unusable(path: Path, reason: str) -> None:
@@ -50,16 +57,71 @@ def _warn_unusable(path: Path, reason: str) -> None:
           "expect a slow scan.", file=sys.stderr)
 
 
+# Each collector's own JSON text in the state file this process last read or wrote, so that a save
+# need not parse the other collectors. Used only while the file still holds exactly these texts.
+_texts: dict[str, str] | None = None
+_HEAD, _TAIL = '{"collectors":{', "}}"
+
+
+def _dumps(value: object) -> str:
+    return json.dumps(value, separators=(",", ":"))
+
+
+def _pieces(texts: dict[str, str]) -> Iterator[str]:
+    """The file that holds these texts, in pieces: a joined copy of it can be large."""
+    yield _HEAD
+    for i, (name, text) in enumerate(texts.items()):
+        yield f"{',' if i else ''}{_dumps(name)}:"
+        yield text
+    yield _TAIL
+
+
+def _holds(file_text: str, texts: dict[str, str]) -> bool:
+    at = 0
+    for piece in _pieces(texts):
+        if not file_text.startswith(piece, at):
+            return False
+        at += len(piece)
+    return at == len(file_text)
+
+
+def _split(text: str) -> tuple[dict[str, Any], dict[str, str]] | None:
+    """Each collector's value and its own text, in one parse. None for a file that is not in
+    save_state's layout: the caller then parses it whole."""
+    decode = json.JSONDecoder().raw_decode
+    values: dict[str, Any] = {}
+    texts: dict[str, str] = {}
+    at = len(_HEAD)
+    if not text.startswith(_HEAD):
+        return None
+    try:
+        while True:
+            name, colon = decode(text, at)
+            if not isinstance(name, str) or text[colon] != ":":
+                return None
+            values[name], end = decode(text, colon + 1)
+            texts[name] = text[colon + 1:end]
+            if text[end] != ",":
+                return (values, texts) if text[end:] == _TAIL else None
+            at = end + 1
+    except (ValueError, IndexError):
+        return None
+
+
 def load_state() -> dict[str, Any]:
     """The watermarks. A read error (a root-owned file, EIO) raises AutError: the file may be fine,
     and starting clean would end with save_state replacing it."""
+    global _texts
     path = state_path()
     try:
-        obj = json.loads(path.read_text())
+        text = path.read_text()
+        if split := _split(text):
+            values, _texts = split
+            return {"collectors": values}
+        obj = json.loads(text)
     except FileNotFoundError:
         return {"collectors": {}}       # first run on this machine: genuinely nothing yet
     except OSError as exc:
-        from .config import AutError    # here because config imports this module
         raise AutError(f"aut: could not read {path} ({exc}); fix its owner or mode") from exc
     except ValueError as exc:           # JSONDecodeError and UnicodeDecodeError are ValueErrors
         _warn_unusable(path, str(exc))
@@ -106,14 +168,38 @@ def save_state(state: dict[str, Any], names: Iterable[str]) -> None:
     that copy back whole would roll the other's watermarks back. Two runs of one collector still
     race on its own entry, which costs a re-read at most: the sink dedups on event_id. A read error
     raises, because the file may hold other collectors' good watermarks. A save that changes
-    nothing leaves the file alone: every collector saves after each scan, and the file can be large."""
+    nothing leaves the file alone: every collector saves after each scan, and the file can be large.
+    For the same reason the other collectors are not parsed while their texts are known."""
+    global _texts
     path = state_path()
     with _locked(path):
         try:
-            disk = json.loads(path.read_text(encoding="utf-8"))
+            text = path.read_text(encoding="utf-8")
         except (FileNotFoundError, ValueError):
-            disk = {}
+            text = ""
+        texts, _texts = _texts, None    # set again below; after a failure the next save parses
+        # The content decides, not the file's identity: inode, size and mtime can all repeat.
+        if texts is None or not _holds(text, texts):
+            texts = split[1] if (split := _split(text)) else None
+            split = None
         changed = False
+        if texts is not None:
+            del text                    # it can be large, and so can the copies made below
+            for name in names:
+                if name in state["collectors"]:
+                    new = _dumps(state["collectors"][name])
+                    changed |= texts.get(name) != new
+                    texts[name] = new
+                elif texts.pop(name, None) is not None:
+                    changed = True
+            if changed:
+                atomic_write_text(path, "".join(_pieces(texts)))
+            _texts = texts
+            return
+        try:
+            disk = json.loads(text)
+        except ValueError:
+            disk = {}
         if not isinstance(disk, dict):
             disk = {}
         if not isinstance(disk.get("collectors"), dict):    # also a missing or corrupt file
@@ -128,7 +214,7 @@ def save_state(state: dict[str, Any], names: Iterable[str]) -> None:
                 del saved[name]
                 changed = True
         if changed:
-            atomic_write_text(path, json.dumps(disk, separators=(",", ":")))
+            atomic_write_text(path, _dumps(disk))
 
 
 def warn_if_group_readable(path: Path) -> None:
@@ -154,6 +240,7 @@ def atomic_write_text(path: Path, text: str, *, shared: bool = False,
     a half-written file. Creates the parent directory. The file is private to this user unless
     `shared`, for a file other users or services may read: then it gets the mode a plain write
     would."""
+    import tempfile     # slow to load, and a status line writes nothing
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=str(path.parent), suffix=".tmp")
     try:

@@ -5,7 +5,8 @@ alone can hold tens of gigabytes. Inside `usage_reads()` a tailing collector's c
 by everything its rows depend on: the file's identity, size and mtime, the offset and the entry it
 is read from, the collector's context and the code that parses it. A hit returns that chunk's usage
 rows, skip counts and resulting entry without opening the file. Only usage rows are kept, so a
-cached read serves usage consumers only; scans and backfills never use it.
+cached read serves usage consumers only; scans and backfills never use it. A report that names its
+period decodes only the chunks with rows near it.
 
 The cache sits beside the watermark (AUT_USAGE_CACHE overrides the path, "off" disables it). It
 holds what export already writes, and each log's saved read state as state.json does: its full
@@ -29,10 +30,11 @@ from collections import Counter
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import astuple, dataclass, fields
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Sequence
 
-from ..event import EventSession, Row, UsageEvent
+from ..event import EventSession, Row, UsageEvent, parse_ts
 from ..state import state_path
 
 _CACHE_V = 1
@@ -43,6 +45,8 @@ READ_AHEAD_AFTER = 200
 # A row is stored as these fields in order, then its session: the dataclass's last field.
 _USAGE_FIELDS = tuple(f.name for f in fields(UsageEvent))[:-1]
 assert fields(UsageEvent)[-1].name == "session"
+_COMPACT = json.JSONEncoder(separators=(",", ":")).encode
+_CANONICAL = json.JSONEncoder(sort_keys=True, default=str).encode
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,6 +55,24 @@ class CachedChunk:
     entry: dict[str, Any]
     skipped: Counter[str]
     rows: list[Row]
+
+
+@dataclass(slots=True)
+class UsageWindow:
+    """The period a report needs rows of. A cached chunk with no agent row in it comes back without
+    rows, and what the report says about rows outside its period is gathered here instead."""
+    start: datetime
+    end: datetime
+    first: datetime | None = None
+    last: datetime | None = None
+    invalid_timestamps: int = 0
+
+    def pass_over(self, first: str | None, last: str | None, invalid_timestamps: int) -> None:
+        self.invalid_timestamps += invalid_timestamps
+        if first is not None and last is not None:
+            low, high = datetime.fromisoformat(first), datetime.fromisoformat(last)
+            self.first = low if self.first is None else min(self.first, low)
+            self.last = high if self.last is None else max(self.last, high)
 
 
 def _package_imports(path: Path, root: Path) -> Iterator[Path]:
@@ -90,6 +112,12 @@ def _code_version(collector: str) -> str:
     return digest.hexdigest()
 
 
+@functools.cache
+def _context_version(collector: str, name: str, context: str) -> str:
+    """The part of a fingerprint that all files of one report share."""
+    return hashlib.sha256(_COMPACT([_code_version(collector), name, context]).encode()).hexdigest()
+
+
 def cache_path() -> Path | None:
     configured = os.environ.get("AUT_USAGE_CACHE")
     if configured == "off":
@@ -99,22 +127,43 @@ def cache_path() -> Path | None:
     return state_path().with_name("usage-cache.sqlite3")
 
 
-def _encode(chunk: CachedChunk) -> bytes:
-    rows = [[*(getattr(r, name) for name in _USAGE_FIELDS),
+def _encode(rows: Iterable[Row]) -> bytes:
+    data = [[*(getattr(r, name) for name in _USAGE_FIELDS),
              astuple(r.session) if r.session else None]
-            for r in chunk.rows if isinstance(r, UsageEvent)]
-    data = {"new_off": chunk.new_off, "entry": chunk.entry, "skipped": dict(chunk.skipped),
-            "rows": rows}
-    return zlib.compress(json.dumps(data, separators=(",", ":")).encode(), 1)
+            for r in rows if isinstance(r, UsageEvent)]
+    return zlib.compress(_COMPACT(data).encode(), 1)
 
 
-def _decode(blob: bytes) -> CachedChunk:
-    data = json.loads(zlib.decompress(blob))
+def _decode(blob: bytes) -> list[Row]:
     rows: list[Row] = []
-    for values in data["rows"]:
+    for values in json.loads(zlib.decompress(blob)):
         values[-1] = EventSession(*values[-1]) if values[-1] else None
         rows.append(UsageEvent(*values))
-    return CachedChunk(data["new_off"], data["entry"], Counter(data["skipped"]), rows)
+    return rows
+
+
+def _instant(stamp: datetime) -> str:
+    """A moment as text that sorts by time."""
+    return stamp.astimezone(timezone.utc).isoformat(timespec="microseconds")
+
+
+def _bounds(rows: Iterable[Row]) -> tuple[str | None, str | None, int]:
+    """The first and last moment of a chunk's agent rows, None without any, and how many of its rows
+    have no usable timestamp."""
+    moments: list[str] = []
+    invalid = 0
+    for row in rows:
+        stamp = parse_ts(row.ts)
+        if stamp is None:
+            invalid += 1
+        elif isinstance(row, UsageEvent) and row.kind == "agent":
+            try:
+                # A time without a zone is a moment only in the reader's ledger zone, and one at the
+                # edge of the calendar may have none in UTC: these bounds put it in every period.
+                moments += [_instant(stamp)] if stamp.tzinfo else ["", "~"]
+            except OverflowError:
+                moments += ["", "~"]
+    return min(moments, default=None), max(moments, default=None), invalid
 
 
 class UsageCache:
@@ -122,8 +171,12 @@ class UsageCache:
     report keeps its work, and a second report is not locked out of the cache.
     A report with nothing settled to keep creates no file."""
 
-    def __init__(self, path: Path, read_ahead: Callable[[], None] | None = None) -> None:
+    def __init__(self, path: Path, read_ahead: Callable[[], None] | None = None,
+                 window: UsageWindow | None = None) -> None:
         self.path = path
+        self._window = window
+        self._period = {"start": _instant(window.start) if window else None,
+                        "end": _instant(window.end) if window else None}
         self._read_ahead = read_ahead
         self._stored = 0
         self._db: sqlite3.Connection | None = None
@@ -136,44 +189,63 @@ class UsageCache:
             db = sqlite3.connect(self.path, timeout=30)
             db.execute("PRAGMA journal_mode=WAL")
             db.execute("PRAGMA synchronous=NORMAL")
-            db.execute("CREATE TABLE IF NOT EXISTS chunk (name TEXT NOT NULL, path TEXT NOT NULL,"
-                       " off INTEGER NOT NULL, fingerprint TEXT NOT NULL, data BLOB NOT NULL,"
-                       " PRIMARY KEY (name, path, off))")
+            db.execute("DROP TABLE IF EXISTS chunk")    # the first format: its space is used again
+            # `rows` stays last: SQLite then reads the other columns without loading it.
+            db.execute("CREATE TABLE IF NOT EXISTS usage_chunk (name TEXT NOT NULL,"
+                       " path TEXT NOT NULL, off INTEGER NOT NULL, fingerprint TEXT NOT NULL,"
+                       " new_off INTEGER NOT NULL, first_at TEXT, last_at TEXT,"
+                       " invalid_timestamps INTEGER NOT NULL, skipped TEXT NOT NULL,"
+                       " entry TEXT NOT NULL, rows BLOB NOT NULL, PRIMARY KEY (name, path, off))")
             self._db = db
         return self._db
 
     def fingerprint(self, name: str, context: str, path: str, st: os.stat_result, off: int,
                     end_offset: int | None, entry: object, collector: str | None = None) -> str:
-        key = [_code_version(collector or name), name, context, path, st.st_ino, st.st_size, st.st_mtime_ns, off,
-               end_offset, entry]
-        return hashlib.sha256(json.dumps(key, sort_keys=True, default=str).encode()).hexdigest()
+        key = [_context_version(collector or name, name, context), path, st.st_ino, st.st_size,
+               st.st_mtime_ns, off, end_offset, entry]
+        return hashlib.sha256(_CANONICAL(key).encode()).hexdigest()
 
     def get(self, name: str, path: str, off: int, fingerprint: str) -> CachedChunk | None:
         if self._broken:
             return None
         try:
             db = self._connect(create=False)
-            found = db.execute("SELECT fingerprint, data FROM chunk WHERE name = ? AND path = ? "
-                               "AND off = ?", (name, path, off)).fetchone() if db else None
-            return _decode(found[1]) if found and found[0] == fingerprint else None
+            found = db.execute(
+                "SELECT new_off, entry, skipped, first_at, last_at, invalid_timestamps, CASE WHEN"
+                " :start IS NULL OR (last_at >= :start AND first_at < :end) THEN rows END"
+                " FROM usage_chunk WHERE name = :name AND path = :path AND off = :off"
+                " AND fingerprint = :fingerprint",
+                {**self._period, "name": name, "path": path, "off": off,
+                 "fingerprint": fingerprint}).fetchone() if db else None
+            if found is None:
+                return None
+            new_off, entry, skipped, first, last, invalid, blob = found
+            chunk = CachedChunk(new_off, json.loads(entry), Counter(json.loads(skipped)),
+                                _decode(blob) if blob is not None else [])
+            if self._window and blob is None:
+                self._window.pass_over(first, last, invalid)
+            return chunk
         except (OSError, sqlite3.Error, ValueError, TypeError, KeyError, zlib.error) as exc:
             self._fail(exc)
             return None
 
-    def put(self, name: str, path: str, off: int, fingerprint: str, chunk: CachedChunk) -> None:
+    def put(self, name: str, path: str, off: int, fingerprint: str, chunk: CachedChunk,
+            costly: bool = True) -> None:
+        """Keep a chunk. One that was not `costly` to read is no reason to start other processes."""
         if self._broken:
             return
         try:
             db = self._connect(create=True)
             assert db is not None
-            db.execute("INSERT OR REPLACE INTO chunk VALUES (?, ?, ?, ?, ?)",
-                       (name, path, off, fingerprint, _encode(chunk)))
+            db.execute("INSERT OR REPLACE INTO usage_chunk VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                       (name, path, off, fingerprint, chunk.new_off, *_bounds(chunk.rows),
+                        _COMPACT(chunk.skipped), _COMPACT(chunk.entry), _encode(chunk.rows)))
             db.commit()
         except (OSError, sqlite3.Error, ValueError, TypeError) as exc:
             self._fail(exc)
             return
-        self._stored += 1
-        if self._read_ahead and self._stored == READ_AHEAD_AFTER:
+        self._stored += costly
+        if costly and self._read_ahead and self._stored == READ_AHEAD_AFTER:
             self._read_ahead()
 
     def close(self) -> None:
@@ -220,12 +292,14 @@ def settled(st: os.stat_result) -> bool:
 
 @contextmanager
 def usage_reads(read_ahead: Callable[[], None] | None = None,
-                shard: tuple[int, int] | None = None) -> Iterator[None]:
+                shard: tuple[int, int] | None = None,
+                window: UsageWindow | None = None) -> Iterator[None]:
     """Read collectors for usage rows only, reusing cached chunks of unchanged logs. `read_ahead`
     runs once, when many chunks were missing: it may fill the cache for the rest of the read.
-    `shard` (index, count) reads only that share of a tailing collector's files."""
+    `shard` (index, count) reads only that share of a tailing collector's files. With a `window`,
+    a cached chunk outside it yields no rows; parsed rows are never held back."""
     path = cache_path()
-    cache = UsageCache(path, read_ahead) if path is not None else None
+    cache = UsageCache(path, read_ahead, window) if path is not None else None
     token = _CURRENT.set(_UsageReads(cache, shard))
     try:
         yield

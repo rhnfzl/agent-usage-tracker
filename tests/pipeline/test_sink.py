@@ -9,7 +9,9 @@ import http.client
 import io
 import json
 import re
+import sys
 import tempfile
+import types
 from pathlib import Path
 
 import pytest
@@ -94,6 +96,21 @@ def test_a_warned_dsn_still_connects() -> None:
         push.insert_pg("postgresql://db.example/agents", [_act()])
     assert _tables(log) == ["agents.activity_event", "commit"], log
     sink._warn_if_plaintext.cache_clear()
+
+
+@pytest.mark.parametrize("dsn, ours", [
+    ("postgresql://db.example/agents?sslmode=require", True),
+    ("host=db.example sslmode=require", True),
+    ("postgresql://db.example/agents?sslmode=require&keepalives_idle=300", False),
+    ("host=db.example sslmode=require keepalives = 0", False),
+])
+def test_connect_sends_keepalives_unless_the_dsn_sets_them(monkeypatch, dsn, ours) -> None:
+    calls: list = []
+    monkeypatch.setitem(sys.modules, "psycopg", types.SimpleNamespace(
+        connect=lambda dsn, **kwargs: calls.append((dsn, kwargs))))
+    sink.connect(dsn, 7)
+    alive = {"keepalives_idle": 30, "keepalives_interval": 10, "keepalives_count": 3}
+    assert calls == [(dsn, {"connect_timeout": 7, **(alive if ours else {})})]
 
 
 def test_webhook_failure_warns_once_and_falls_back() -> None:

@@ -1,8 +1,12 @@
 import json
 from datetime import datetime, timezone
 
+import pytest
+
 from agent_usage_tracker.cli import main
+from agent_usage_tracker.improve import access
 from agent_usage_tracker.improve.store import Store
+from agent_usage_tracker.redact import redact
 
 from .transcript_fixtures import write_completed_transcript
 
@@ -26,6 +30,54 @@ def test_exact_search_preview_keeps_casefolded_match(capsys, tmp_path):
     assert result["items"][0]["event_id"] == "result"
     assert "Straße failed" in result["items"][0]["preview"]
     assert "text" not in result["items"][0]
+
+
+def test_exact_search_redacts_only_events_that_can_match(tmp_path, monkeypatch):
+    store = Store(tmp_path / "private")
+    session = store.put("sessions", {"agent": "codex", "coverage": {}, "events": [
+        *({"id": f"e{n}", "kind": "result", "text": f"ordinary output {n}"} for n in range(50)),
+        {"id": "hit", "kind": "result", "text": "Rare Phrase password=fixture-only"},
+    ]})
+    audit = store.put("audits", {"session_ids": [session], "coverage": {}})
+    reader = access.Evidence("redacted", store, audit)
+    redacted = []
+    monkeypatch.setattr(access, "redact", lambda text: redacted.append(text) or redact(text))
+
+    assert [hit["preview"] for hit in reader.search("rare phrase", mode="exact")["items"]] == [
+        "Rare Phrase password=[redacted]"]
+    assert redacted == ["Rare Phrase password=fixture-only"]
+
+
+@pytest.mark.parametrize("content", ["redacted", "full"])
+def test_exact_search_early_skip_changes_no_page(tmp_path, monkeypatch, content):
+    store = Store(tmp_path / "private")
+    texts = ['say password="two words" now', "at https://me:pw@host/x", "token=[redacted] end",
+             "ordinary output", "\u0130stanbul stra\u00dfe a.b@example.test \ufb01n", "",
+             r'{"note":"caf\u00e9"}']
+    session = store.put("sessions", {"agent": "codex", "coverage": {}, "events": [
+        {"id": f"e{n}", "kind": "call" if n % 2 == 0 else "result", "text": text}
+        for n, text in enumerate(texts)]})
+    audit = store.put("audits", {"session_ids": [session], "coverage": {}})
+    reader = access.Evidence(content, store, audit)
+    monkeypatch.setattr(access, "SEARCH_BUDGET", 3)
+
+    def pages():
+        found = []
+        for needle in ("red", "REDACTED", "[red", "=[redacted] e", "d]@", "]", "://[", "fixture", "two words",
+                       "pw", "@host", "STRASSE", "\u0130", "i\u0307s", "FIN", "output", "caf\u00e9", "absent"):
+            for filters in ({}, {"kind": "result"}, {"argument_path": "/note"}):
+                cursor = ""
+                while cursor is not None:
+                    page = reader.search(needle, mode="exact", limit=2, cursor=cursor, **filters)
+                    found.append(page)
+                    cursor = page["next_cursor"]
+        return found
+
+    skipping = pages()
+    monkeypatch.setattr(access, "redacted_may_contain", lambda text, needle: True)
+    assert skipping == pages()
+    # Only the decoded argument holds this text, so a check on the captured text must not hide it.
+    assert any(page["items"] for page in skipping if "argument_path" in page)
 
 
 def test_capture_search_content_modes_and_bundle(tmp_path, monkeypatch, capsys):

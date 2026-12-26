@@ -11,7 +11,7 @@ import sys
 import time
 from contextlib import closing
 from dataclasses import asdict, replace
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -20,7 +20,7 @@ from agent_usage_tracker import scan, summary
 from agent_usage_tracker.collectors import REGISTRY, _util, codex, drain, usage_cache
 from agent_usage_tracker.collectors.usage_cache import cache_path, usage_only, usage_reads
 from agent_usage_tracker.event import ActivityEvent, EventSession, UsageEvent
-from codex_pi_helpers import _meta
+from codex_pi_helpers import _meta, _write_jsonl
 from test_codex_archive import _rollout, _zst, needs_zstd
 from test_summary import write_summary_logs
 
@@ -141,8 +141,8 @@ def test_a_report_that_stops_early_keeps_its_chunks_and_locks_nobody_out(tmp_pat
     with usage_reads():
         claude_rows(tmp_path, cfg)
         with closing(sqlite3.connect(cache_path(), timeout=0)) as other:     # the first is open
-            assert other.execute("SELECT count(*) FROM chunk").fetchone()[0] > 0
-            other.execute("DELETE FROM chunk")
+            assert other.execute("SELECT count(*) FROM usage_chunk").fetchone()[0] > 0
+            other.execute("DELETE FROM usage_chunk")
             other.commit()
 
 
@@ -250,6 +250,22 @@ def test_many_missing_chunks_are_read_by_several_processes(tmp_path, monkeypatch
     assert len(read_here) == 1          # the other processes read the rest
 
 
+def test_the_other_processes_do_not_decode_what_is_cached(tmp_path, monkeypatch):
+    """Each of them reads its share of all history, but only to parse what the cache is missing."""
+    cfg = replace(write_summary_logs(tmp_path), agents=("claude_code",))
+    more_claude_logs(tmp_path, 4)
+    settle(tmp_path)
+    report_and_export(cfg)
+    new = claude_log(tmp_path, "new", ("new", "2026-06-15T10:00:00Z"))
+    os.utime(new, (time.time() - 3600,) * 2)                # the others keep their time and their chunk
+    expected = uncached(cfg, monkeypatch)
+    decoded = count_decodes(monkeypatch)
+    scan._read_shard("claude_code", cfg, 0, 1)
+    assert decoded == []
+    no_log_reads(monkeypatch)                               # it did parse and keep the new log
+    assert report_and_export(cfg) == expected
+
+
 def test_a_failed_read_ahead_leaves_the_report_complete(tmp_path, monkeypatch, capsys):
     cfg = replace(write_summary_logs(tmp_path), agents=("claude_code",))
     more_claude_logs(tmp_path, 3)
@@ -346,3 +362,202 @@ def test_parsing_an_archive_also_answers_who_wrote_it(tmp_path, monkeypatch, met
                 advance()
         monkeypatch.setattr(codex, "_decompressed", lambda path: pytest.fail(f"{path} read again"))
         assert codex.rollout_client(path) == expected
+
+
+def claude_log(home, name, *stamps, **changes):
+    """A log with one five-token turn per (id, timestamp) pair."""
+    path = home / f".claude/projects/orchard/{name}.jsonl"
+    path.write_text("".join(json.dumps({
+        "type": "assistant", "uuid": key, "requestId": key, "timestamp": ts,
+        "cwd": "/example/orchard", "sessionId": name,
+        "message": {"id": key, "model": "model-a",
+                    "usage": {"input_tokens": 5, "output_tokens": 0}}, **changes}) + "\n"
+        for key, ts in stamps), encoding="utf-8")
+    return path
+
+
+def count_decodes(monkeypatch):
+    real, decoded = usage_cache._decode, []
+
+    def decode(blob):
+        decoded.append(real(blob))
+        return decoded[-1]
+
+    monkeypatch.setattr(usage_cache, "_decode", decode)
+    return decoded
+
+
+def test_a_report_decodes_only_the_chunks_near_its_window(tmp_path, monkeypatch):
+    """A one-day report used to decode every cached row of all history."""
+    cfg = write_summary_logs(tmp_path)
+    for month in range(1, 6):
+        claude_log(tmp_path, f"old-{month}", (f"old-{month}", f"2026-0{month}-03T10:00:00.25Z"))
+    claude_log(tmp_path, "later", ("later", "2026-09-01T12:00:00+05:30"))
+    broken = claude_log(tmp_path, "broken", ("broken", "2026-02-03T10:00:00Z"), ("bad", "yesterday"))
+    with broken.open("a", encoding="utf-8") as fh:
+        fh.write("{not json\n")
+    settle(tmp_path)
+    expected = uncached(cfg, monkeypatch)
+    claude = expected[0]["sources"][0]
+    assert (claude["first_event_at"], claude["latest_event_at"], claude["invalid_timestamps"],
+            claude["skipped_records"], claude["status"]) == (
+        "2026-01-03T10:00:00.250000+00:00", "2026-09-01T06:30:00+00:00", 1, {"malformed_records": 1},
+        "partial")
+    assert report_and_export(cfg) == expected
+    no_log_reads(monkeypatch)
+    decoded = count_decodes(monkeypatch)
+    report = summary.build_summary(cfg, since=SINCE, until=UNTIL)
+    assert report == expected[0]
+    assert len(decoded) == 3                                # main, its copy and the pi log, of 10
+    assert report_and_export(cfg) == expected               # an export still gets every row
+
+
+@pytest.mark.parametrize("zone", ["Europe/Amsterdam", "Pacific/Kiritimati", "America/Los_Angeles"])
+def test_a_time_without_a_zone_is_judged_in_the_zone_of_the_reader(tmp_path, monkeypatch, zone):
+    cfg = replace(write_summary_logs(tmp_path), agents=("claude_code",))
+    claude_log(tmp_path, "naive", ("naive-1", "2026-06-15T00:30:00"), ("naive-2", "2026-06-15T23:30:00"))
+    claude_log(tmp_path, "far", ("far", "2026-01-01T00:30:00"))      # the source's first event
+    claude_log(tmp_path, "edge", ("end", "9999-12-31T23:59:59Z"))
+    settle(tmp_path)
+    report_and_export(cfg)                                  # stored by a reader in another zone
+    cfg = replace(cfg, ledger_timezone=zone)
+    assert report_and_export(cfg) == uncached(cfg, monkeypatch)
+
+
+def test_a_time_with_no_moment_in_utc_is_kept(tmp_path, monkeypatch):
+    cfg = replace(write_summary_logs(tmp_path), agents=("claude_code",))
+    claude_log(tmp_path, "edge", ("edge", "0001-01-01T00:00:00+05:00"))
+    settle(tmp_path)
+
+    def export():
+        out = io.StringIO()
+        scan.run_export(cfg, cfg.agents, out)
+        return out.getvalue()
+
+    monkeypatch.setenv("AUT_USAGE_CACHE", "off")
+    expected = export()
+    monkeypatch.delenv("AUT_USAGE_CACHE")
+    assert "0001-01-01T00:00:00+05:00" in expected
+    assert export() == expected
+    no_log_reads(monkeypatch)
+    assert export() == expected
+
+
+@pytest.mark.parametrize("hours", [-47, -1, 1, 47])
+def test_copies_of_one_event_on_both_sides_of_the_edge_count_once(tmp_path, monkeypatch, hours):
+    """The first copy read decides the time, so it must be decoded although it lies outside."""
+    cfg = replace(write_summary_logs(tmp_path), agents=("claude_code",))
+    noon = datetime(2026, 6, 15, 10, tzinfo=timezone.utc)
+    edge = datetime(2026, 6, 14 if hours < 0 else 15, 22, tzinfo=timezone.utc)
+    for name, moment in (("a", noon), ("b", edge + timedelta(hours=hours))):
+        claude_log(tmp_path, f"copy-{name}", ("same", moment.isoformat()))
+    settle(tmp_path)
+    expected = uncached(cfg, monkeypatch)
+    for _ in range(2):
+        assert report_and_export(cfg) == expected
+
+
+def test_a_window_at_the_edge_of_the_calendar(tmp_path, monkeypatch):
+    cfg = replace(write_summary_logs(tmp_path), ledger_timezone="UTC")
+    settle(tmp_path)
+    window = {"since": date.min, "until": date.max, "now": datetime(2026, 6, 20, tzinfo=timezone.utc)}
+    first = summary.build_summary(cfg, **window)
+    assert first["totals"]["events"] == 4
+    no_log_reads(monkeypatch)
+    assert summary.build_summary(cfg, **window) == first
+
+
+def test_a_cache_in_the_first_format_is_refilled_once(tmp_path, monkeypatch):
+    cfg = write_summary_logs(tmp_path)
+    settle(tmp_path)
+    expected = uncached(cfg, monkeypatch)
+    with closing(sqlite3.connect(cache_path())) as old:
+        old.execute("CREATE TABLE chunk (name TEXT NOT NULL, path TEXT NOT NULL, off INTEGER NOT NULL,"
+                    " fingerprint TEXT NOT NULL, data BLOB NOT NULL, PRIMARY KEY (name, path, off))")
+        old.execute("INSERT INTO chunk VALUES ('pi', '/example', 0, 'old', x'00')")
+        old.commit()
+    assert report_and_export(cfg) == expected
+    with closing(sqlite3.connect(cache_path())) as now:
+        assert now.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall() == [
+            ("usage_chunk",)]
+    no_log_reads(monkeypatch)
+    assert report_and_export(cfg) == expected
+
+
+@needs_zstd
+@pytest.mark.parametrize("max_lines", [50000, 3])
+def test_a_first_report_starts_one_process_per_archive_chunk(tmp_path, monkeypatch, max_lines):
+    """With an import index each archive was decompressed again for its first line, and git was asked
+    for a repo key that no usage row carries."""
+    monkeypatch.setattr(codex, "ARCHIVE_MAX_LINES", max_lines)
+    cfg = replace(write_summary_logs(tmp_path), agents=("codex",))
+    work = tmp_path / "work"
+    work.mkdir()
+    for i in range(3):
+        meta, *records = _rollout(f"session-{i}")
+        meta["payload"]["cwd"] = str(work)
+        _zst(tmp_path, f"a{i}", [meta, *records])
+    (tmp_path / ".codex/external_agent_session_imports.json").write_text(json.dumps(
+        {"records": [{"imported_thread_id": "another", "imported_at": 1767225600}]}))
+    settle(tmp_path)
+    real, started = subprocess.Popen, []
+
+    def popen(cmd, *args, **kwargs):
+        started.append(Path(cmd[0]).stem)
+        return real(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    expected = uncached(cfg, monkeypatch)
+    assert "git" not in started
+    started.clear()
+    out = io.StringIO()
+    scan.run_export(cfg, cfg.agents, out)
+    assert out.getvalue() == expected[2] and len(out.getvalue().splitlines()) == 1 + 12
+    chunks = 1 if max_lines == 50000 else 3                 # 6 lines each; the last chunk finds the end
+    assert started == ["zstd"] * 3 * chunks
+    started.clear()
+    for batches in drain(REGISTRY["codex"].collect, cfg, {}, "codex"):
+        for _rows, advance in batches:
+            advance()
+    assert "git" in started                                 # a scan still keys its rows
+
+
+def test_an_export_after_a_summary_starts_no_processes(tmp_path, monkeypatch):
+    """A summary does not ask who wrote each plain rollout, so an export with T3 links does: one line
+    of each, which is no reason to read logs ahead that are cached already."""
+    cfg = replace(write_summary_logs(tmp_path), agents=("codex", "t3"),
+                  t3_activity_since="2026-01-01T00:00:00Z")
+    for i in range(4):
+        _write_jsonl(tmp_path / f".codex/sessions/2026/03/01/rollout-{i}.jsonl", _rollout(f"s-{i}"))
+    settle(tmp_path)
+    expected = uncached(cfg, monkeypatch)
+    with monkeypatch.context() as only_summary:
+        only_summary.setattr(codex, "rollout_client", lambda path: pytest.fail("T3 links were made"))
+        summary.build_summary(cfg, since=SINCE, until=UNTIL)
+    monkeypatch.setattr(usage_cache, "READ_AHEAD_AFTER", 1)
+    monkeypatch.setattr(scan, "read_ahead", lambda *args: pytest.fail("processes were started"))
+    no_log_reads(monkeypatch)
+    out = io.StringIO()
+    scan.run_export(cfg, cfg.agents, out)
+    assert out.getvalue() == expected[2] and len(out.getvalue().splitlines()) == 1 + 16
+
+
+@pytest.mark.parametrize("first", [b'{"type": "session_meta", "payload": {"id": "s"}}', b"", b"{broken",
+                                   b"[1]", b"null", b'"text"', b"\xff\xfe", b"\xef\xbb\xbf{}"])
+def test_a_chunk_holds_the_same_first_record_as_the_file(tmp_path, first):
+    path = tmp_path / "rollout-first.jsonl"
+    path.write_bytes(first + b"\n" + b'{"type": "event_msg"}\n')
+    lines, _off = _util.read_new_lines(str(path), 0)
+    assert codex.parse_record(lines[0]) == codex.rollout_head(str(path))
+
+
+def test_a_later_chunk_does_not_pass_its_first_line_off_as_the_file_s(tmp_path):
+    path = tmp_path / "rollout-later.jsonl"
+    _write_jsonl(path, [{"type": "session_meta", "payload": {"session_id": "s"}},
+                        {"type": "event_msg", "payload": {"type": "other"}}])
+    off = len(path.read_bytes().splitlines(keepends=True)[0])
+    lines, _off = _util.read_new_lines(str(path), off)
+    bound = datetime(2026, 6, 15, tzinfo=timezone.utc)
+    cur = {}
+    codex._prepare_import(str(path), cur, off, lines[0], None, {"s": bound})
+    assert cur["import_checked"] == bound.isoformat()

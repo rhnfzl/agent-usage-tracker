@@ -9,6 +9,7 @@ import re
 import secrets
 import subprocess  # nosec B404 # one git_argv call below, no shell
 import sys
+from threading import Lock
 from urllib.parse import urlparse
 
 from .config import AutError
@@ -136,11 +137,13 @@ class RepoKeys:
     def __init__(self, salt: str | None, *, create: bool = True) -> None:
         self._configured, self._create = salt, create
         self._salt: bytes | None = None
+        self._salt_lock = Lock()     # aut outcomes shares one RepoKeys between threads
         self._cwd: dict[object, str | None] = {}
 
     def of(self, identity: str) -> str | None:
-        if self._salt is None:
-            self._salt = _load_salt(self._configured, self._create)
+        with self._salt_lock:
+            if self._salt is None:
+                self._salt = _load_salt(self._configured, self._create)
         if not self._salt:
             return None
         return hmac.new(self._salt, identity.encode("utf-8"), hashlib.sha256).hexdigest()

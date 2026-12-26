@@ -11,15 +11,19 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from itertools import chain
 from typing import Any, Callable, Iterable, Iterator, Sequence
 
 from ..event import INT64_MAX, Batch, CollectorUnavailable, Row
 from ..diagnostics import note_skips
 from .usage_cache import CachedChunk, current_cache, in_shard, settled, usage_rows
 
-# Cap lines read per file per scan so a huge first-scan/backfill file can't spike memory.
+# Cap lines read per file per scan so a huge first-scan/backfill file saves its progress in steps.
 # The offset is committed at the cap, so the next scan simply continues from there.
 _MAX_LINES = 50000
+# Lines are no bound on memory: one can be tens of MB. A chunk past this many bytes is parsed while
+# it is read (LongChunk) instead of held.
+_HOLD_BYTES = 8 * 1024 * 1024
 # How much of the last consumed line identifies the content before a watermark's offset.
 TAIL_BYTES = 4096
 MS_PER_S = 1000
@@ -147,39 +151,62 @@ def raise_if_unreadable(name: str, skipped: Counter[str]) -> None:
                                    "left for the next scan")
 
 
+@dataclass
+class LongChunk:
+    """A chunk over _HOLD_BYTES: the lines read so far, and the open reader of the others."""
+    held: list[bytes]
+    rest: Iterator[bytes]
+
+    def lines(self, cur: Any, off: int) -> Iterator[bytes]:
+        """Every line, once. After the last one the chunk's end is in the entry `cur`, where a held
+        chunk's is from the start. A failed or refused read raises here, before that."""
+        raw = b""
+        for raw in chain(self.held, self.rest):
+            off += len(raw)
+            yield raw
+        cur["off"], cur["tail"] = off, tail_fingerprint([raw])
+
+
+def _complete_lines(path: str, offset: int, end_offset: int | None) -> Iterator[bytes]:
+    with open(path, "rb") as fh:
+        snapshot = _SNAPSHOT.get()
+        expected = snapshot.bounds.get(path) if snapshot else None
+        if expected:
+            st = os.fstat(fh.fileno())
+            if st.st_ino != expected[0] or st.st_size < expected[1]:
+                raise _SnapshotChanged
+        fh.seek(offset)
+        consumed, count = offset, 0
+        while count < _MAX_LINES and (end_offset is None or consumed < end_offset):
+            raw = fh.readline(-1 if end_offset is None else end_offset - consumed)
+            if not raw.endswith(b"\n"):
+                break            # EOF, or a trailing partial line: picked up whole next time
+            yield raw
+            consumed += len(raw)
+            count += 1
+        if expected and os.fstat(fh.fileno()).st_size < expected[1]:
+            raise _SnapshotChanged
+
+
 def read_new_lines(path: str, offset: int, *, end_offset: int | None = None,
-                   ) -> tuple[list[bytes], int]:
+                   ) -> tuple[list[bytes] | LongChunk, int]:
     """Stream complete newline-terminated records added after `offset` (capped at _MAX_LINES).
 
     Iterates one line at a time, through end_offset when supplied, and stops at a trailing partial line
-    (no newline yet), leaving it for the next scan. Returns (complete_lines, new_offset). A file
+    (no newline yet), leaving it for the next scan. Returns (complete_lines, new_offset), or for a
+    chunk over _HOLD_BYTES (LongChunk, offset): its end is known once it has been read. A file
     that vanished has nothing new; any other OSError (no permission, a failing disk) is the
     caller's to report.
     """
     lines: list[bytes] = []
     consumed = offset
+    reader = _complete_lines(path, offset, end_offset)
     try:
-        with open(path, "rb") as fh:
-            snapshot = _SNAPSHOT.get()
-            expected = snapshot.bounds.get(path) if snapshot else None
-            if expected:
-                st = os.fstat(fh.fileno())
-                if st.st_ino != expected[0] or st.st_size < expected[1]:
-                    raise _SnapshotChanged
-            fh.seek(offset)
-            while end_offset is None or consumed < end_offset:
-                raw = fh.readline(-1 if end_offset is None else end_offset - consumed)
-                if not raw:
-                    break
-                if raw.endswith(b"\n"):
-                    lines.append(raw)
-                    consumed += len(raw)
-                    if len(lines) >= _MAX_LINES:
-                        break    # commit here; next scan continues from `consumed`
-                else:
-                    break        # trailing partial line at EOF; picked up whole next time
-            if expected and os.fstat(fh.fileno()).st_size < expected[1]:
-                raise _SnapshotChanged
+        for raw in reader:
+            lines.append(raw)
+            consumed += len(raw)
+            if consumed - offset > _HOLD_BYTES:
+                return LongChunk(lines, reader), offset
     except FileNotFoundError:
         return [], offset        # gone now; leave the offset put
     return lines, consumed
@@ -240,11 +267,12 @@ def tail_matches(path: str, entry: dict[str, Any]) -> bool:
 def changed_files(paths: Iterable[str], files: dict[str, Any], fresh: Callable[[os.stat_result], Any],
                   skipped: Counter[str], revisit: Callable[[Any], bool] | None = None,
                   cached: CachedLookup | None = None,
-                  ) -> Iterator[tuple[str, Any, int, list[bytes] | CachedChunk, int]]:
+                  ) -> Iterator[tuple[str, Any, int, list[bytes] | LongChunk | CachedChunk, int]]:
     """Each file of `paths` with something to do: (path, private copy of its entry in `files`,
-    offset read from, complete new lines, new offset). That is a file with bytes past its entry,
-    one whose entry must restart (replaced or truncated: an offset left standing would skip bytes
-    if it regrew past it), and one whose entry `revisit` wants looked at with no new bytes.
+    offset read from, complete new lines, new offset; see read_new_lines). That is a file with bytes
+    past its entry, one whose entry must restart (replaced or truncated: an offset left standing
+    would skip bytes if it regrew past it), and one whose entry `revisit` wants looked at with no
+    new bytes.
     `fresh(st)` is the entry of a file seen for the first time or replaced. The copy is deep so
     that only the caller's watermark callback can publish a chunk's state. A file that cannot be
     read is counted in skipped["unreadable"]. When `cached(path, st, off, end_offset, entry)`
@@ -281,7 +309,7 @@ def changed_files(paths: Iterable[str], files: dict[str, Any], fresh: Callable[[
             if size <= off and not restart and not (revisit and revisit(prev)):
                 continue
             hit = cached(path, st, off, end_offset, prev) if cached and off < size else None
-            lines: list[bytes] | CachedChunk
+            lines: list[bytes] | LongChunk | CachedChunk
             if hit is not None:
                 lines, new_off = hit, hit.new_off
             else:
@@ -301,12 +329,13 @@ def changed_files(paths: Iterable[str], files: dict[str, Any], fresh: Callable[[
 
 def file_batches(name: str, paths: Iterable[str], files: dict[str, Any],
                  fresh: Callable[[os.stat_result], Any],
-                 chunk_rows: Callable[[str, Any, int, list[bytes], Counter[str]], Sequence[Row]],
+                 chunk_rows: Callable[[str, Any, int, Iterable[bytes], Counter[str]], Sequence[Row]],
                  revisit: Callable[[Any], bool] | None = None, *, context: str = "",
                  ) -> Iterator[Batch]:
     """A tailing collector's batches over changed_files. `chunk_rows(path, cur, off, lines, skipped)`
-    makes one file's rows and updates `cur`, the private copy of its entry, whose "off" already
-    holds the new offset; the entry is published only when the batch's callback runs.
+    makes one file's rows and updates `cur`, the private copy of its entry; the entry is published
+    only when the batch's callback runs. `lines` can be read once, to its end; only then does
+    `cur["off"]` surely hold the new offset.
 
     Inside usage_reads(), a chunk's usage rows come from the cache when its file is unchanged.
     `context` names whatever else the rows depend on beyond the file and its entry."""
@@ -329,16 +358,29 @@ def file_batches(name: str, paths: Iterable[str], files: dict[str, Any],
             skipped.update(lines.skipped)
             events: Sequence[Row] = lines.rows
         else:
-            cur["off"] = new_off
-            if (tail := tail_fingerprint(lines)) is not None:
-                cur["tail"] = tail
             before = skipped.copy()
-            events = chunk_rows(path, cur, off, lines, skipped)
             fingerprint, keep = pending.pop((path, off), ("", False))
+            if isinstance(lines, LongChunk):
+                try:
+                    events = chunk_rows(path, cur, off, lines.lines(cur, off), skipped)
+                except (_SnapshotChanged, OSError) as exc:  # as when changed_files itself reads
+                    skipped.clear()
+                    skipped.update(before)
+                    snapshot = _SNAPSHOT.get()
+                    if snapshot and isinstance(exc, _SnapshotChanged):
+                        snapshot.deferred[path] = files
+                    else:
+                        skipped["unreadable"] += 1
+                    continue
+            else:
+                cur["off"] = new_off
+                if (tail := tail_fingerprint(lines)) is not None:
+                    cur["tail"] = tail
+                events = chunk_rows(path, cur, off, lines, skipped)
             rows = usage_rows(events) if cache is not None and keep else None
             if cache is not None and rows is not None:
                 cache.put(name, path, off, fingerprint,
-                          CachedChunk(new_off, cur, skipped - before, rows))
+                          CachedChunk(cur["off"], cur, skipped - before, rows))
 
         def advance_watermark(p: str = path, c: dict[str, Any] = cur) -> None:
             files[p] = c

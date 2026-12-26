@@ -10,7 +10,12 @@ import glob
 import io
 import json
 import os
+import signal
+import sys
 import tempfile
+import threading
+import time
+from _thread import _count, interrupt_main
 from pathlib import Path
 
 import pytest
@@ -18,6 +23,7 @@ import pytest
 from agent_usage_tracker.collectors import claude_code
 from agent_usage_tracker.config import Config
 from agent_usage_tracker.event import UsageEvent
+from agent_usage_tracker.improve import schedule
 from test_collectors import _cfg, _drain, _write_jsonl
 
 
@@ -46,6 +52,22 @@ def test_claude_code() -> None:
         assert e.project == "myproj"
 
 
+def _one_by_one(folder: str, followed: tuple[str, ...]) -> list[str]:
+    """The listing without threads: a folder's own files, then each folder in it."""
+    try:
+        entries = [e for e in os.scandir(folder) if not e.name.startswith(".")]
+    except OSError:
+        return []
+    found = [e.path for e in entries if e.name.endswith(".jsonl")]
+    for e in entries:
+        target = os.path.realpath(e.path)
+        if e.is_symlink() and target not in followed and os.path.isdir(target):
+            found += _one_by_one(e.path, (*followed, target))
+        elif not e.is_symlink() and e.is_dir():
+            found += _one_by_one(e.path, followed)
+    return found
+
+
 @pytest.mark.skipif(os.name == "nt", reason="needs symlinks and POSIX folder permissions")
 def test_log_listing_matches_glob_and_ends_on_a_link_loop(tmp_path) -> None:
     root, outside = tmp_path / "projects", tmp_path / "outside"
@@ -67,10 +89,140 @@ def test_log_listing_matches_glob_and_ends_on_a_link_loop(tmp_path) -> None:
 
         (root / "p/loop").symlink_to(root)
         (outside / "loop").symlink_to(outside)
+        assert claude_code._log_files(root) == _one_by_one(str(root), (os.path.realpath(root),))
         assert sorted(claude_code._log_files(root)) == sorted(found)
+
+        (root / "again").symlink_to(root)       # one level only, so a link back to the root counts
+        main = claude_code._log_files(root, deep=False)
+        assert main == glob.glob(str(root / "*" / "*.jsonl"))
+        assert str(root / "again/top.jsonl") in main
     finally:
         (root / "locked").chmod(0o700)
     assert claude_code._log_files(root / "missing") == []
+
+
+def _projects(home: Path, count: int) -> Path:
+    root = home / ".claude/projects"
+    for i in range(count):
+        for name in ("a.jsonl", "b.jsonl", "s/subagents/c.jsonl", "t/d.jsonl", "u/e.jsonl"):
+            file = root / f"p{i}" / name
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.touch()
+    return root
+
+
+def _wait_for_threads_to_end(before: int) -> None:
+    end = time.monotonic() + 10
+    while _count() > before:
+        assert time.monotonic() < end, "a listing thread did not end"
+        time.sleep(.001)
+
+
+def test_log_listing_order_does_not_depend_on_which_folder_answers_first(tmp_path, monkeypatch) -> None:
+    root = _projects(tmp_path, 12)
+    deep = glob.glob(str(root / "**" / "*.jsonl"), recursive=True)
+    main = glob.glob(str(root / "*" / "*.jsonl"))
+    first, last = os.path.dirname(main[0]), os.path.dirname(main[-1])
+    scandir, lock, finished, last_read = os.scandir, threading.Lock(), [], threading.Event()
+
+    def uneven(folder):
+        if folder == first:
+            assert last_read.wait(30)
+        with lock:
+            finished.append(folder)
+        if folder == last:
+            last_read.set()
+        return scandir(folder)
+
+    monkeypatch.setattr(os, "scandir", uneven)
+    assert claude_code._log_files(root) == deep
+    assert finished.index(first) > finished.index(last)
+    assert len(finished) == len(set(finished)) == 1 + 5 * 12
+    last_read.clear()
+    assert claude_code.main_session_files(tmp_path) == main
+
+
+@pytest.mark.parametrize("listing", ["main_session_files", "_log_files"])
+@pytest.mark.parametrize("stop", ["ctrl-c", "deadline"])
+def test_log_listing_stops_at_once(tmp_path, monkeypatch, listing, stop) -> None:
+    if stop == "deadline" and not hasattr(signal, "setitimer"):
+        pytest.skip("POSIX cooperative deadline")
+    root = _projects(tmp_path, 40)
+    scandir, lock, disk, opened = os.scandir, threading.Lock(), threading.Event(), []
+
+    def stuck(folder):
+        if folder != str(root):
+            with lock:
+                opened.append(folder)
+                last = len(opened) == claude_code._LIST_THREADS
+            if stop == "ctrl-c" and last:
+                time.sleep(.3)      # by now the main thread waits for a result
+                interrupt_main()
+            disk.wait(30)
+        return scandir(folder)
+
+    monkeypatch.setattr(os, "scandir", stuck)
+    before, started = _count(), time.monotonic()
+    try:
+        if stop == "ctrl-c":
+            with pytest.raises(KeyboardInterrupt):
+                getattr(claude_code, listing)(tmp_path if listing == "main_session_files" else root)
+        else:
+            with pytest.raises(schedule._BudgetExpired), \
+                    schedule._cooperative_deadline(started + 1):
+                getattr(claude_code, listing)(tmp_path if listing == "main_session_files" else root)
+        assert time.monotonic() - started < 15      # the disk never answered
+    finally:
+        disk.set()
+    _wait_for_threads_to_end(before)
+    assert len(opened) <= claude_code._LIST_THREADS     # nothing more was opened after the stop
+
+
+def test_log_listing_raises_what_a_thread_raised(tmp_path, monkeypatch) -> None:
+    root, scandir = _projects(tmp_path, 3), os.scandir
+
+    def out_of_memory(folder):
+        if folder != str(root):
+            raise MemoryError
+        return scandir(folder)
+
+    # Put back at once: pytest itself lists tmp_path when it cleans up.
+    with monkeypatch.context() as patch, pytest.raises(MemoryError):
+        patch.setattr(os, "scandir", out_of_memory)
+        claude_code._log_files(root)
+
+
+def test_log_listing_can_be_interrupted_on_any_line(tmp_path) -> None:
+    """A signal handler raises between any two lines, those of the standard library included. That
+    must not swap the exception for another one, or leave a thread waiting for a lock."""
+    class Interrupted(BaseException):
+        pass
+
+    root, before, tracer = _projects(tmp_path, 3), _count(), sys.gettrace()
+    expected = claude_code._log_files(root)
+    line = 0
+    while True:
+        left = line = line + 1
+
+        def interrupt(frame, event, arg):
+            nonlocal left
+            left -= 1
+            if left == 0:
+                raise Interrupted
+            return interrupt
+
+        try:
+            sys.settrace(interrupt)
+            try:
+                listed = claude_code._log_files(root)
+            finally:
+                sys.settrace(tracer)
+        except Interrupted:
+            _wait_for_threads_to_end(before)
+        else:
+            break
+    assert listed == expected
+    assert line > 50
 
 
 def test_duplicate_session_paths_counted_once() -> None:

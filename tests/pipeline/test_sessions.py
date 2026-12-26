@@ -174,7 +174,7 @@ def _fake_psycopg(log, fail_on=None):
 
     connects: list = []
 
-    def _connect(dsn, connect_timeout):
+    def _connect(dsn, **kwargs):
         connects.append(dsn)
         return _Conn()
 

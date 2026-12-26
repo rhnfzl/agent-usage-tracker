@@ -75,7 +75,8 @@ from . import (backup, cursor_run, demo_cli, git_days, inspector, manual_time, o
 from .collectors import REGISTRY
 from .config import (ALL_AGENTS, LABEL_DAYS, LABEL_DECISION_TASKS, LABEL_TASK_NAMES, AutError,
                      Config, ledger_zone, load_config)
-from .push import is_operational_failure, outbox_status, redacted_error, replay_outbox, webhook_url_allowed
+from .errors import report_errors
+from .push import outbox_status, replay_outbox, webhook_url_allowed
 from .state import collector_wm, load_state
 
 
@@ -301,8 +302,7 @@ def cmd_publish_improve(cfg: Config, args: argparse.Namespace) -> None:
 
 _NO_CONFIG_COMMANDS = {"sync-prices": pricing_cli.run, "cursor-run": cmd_cursor_run,
                        "scan-job": cmd_scan_job, "setup": setup_cli.run, "demo": demo_cli.run,
-                       "quota": quota_cli.run, "statusline": quota_cli.run_statusline,
-                       "delivery-notices": quota_cli.run_delivery_notices}
+                       **quota_cli.COMMANDS}
 _AGENT_COMMANDS = {"scan": cmd_scan, "backfill": cmd_backfill, "export": cmd_export,
                    "status": cmd_status, "summary": summary_cli.run}
 _COMMANDS = {"time": cmd_time_add, "outcomes": cmd_outcomes, "outcome": cmd_outcome,
@@ -446,17 +446,7 @@ def _build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
-    try:
-        _dispatch(parser, args)
-    except AutError as exc:
-        print(exc, file=sys.stderr)
-        return 1
-    except Exception as exc:
-        if not is_operational_failure(exc):     # a bug keeps its traceback
-            raise
-        print(f"aut: {redacted_error(exc)}", file=sys.stderr)
-        return 1
-    return 0
+    return report_errors(lambda: _dispatch(parser, args))
 
 
 def _dispatch(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:

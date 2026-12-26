@@ -197,3 +197,55 @@ def test_a_read_error_keeps_a_good_state_file(monkeypatch) -> None:
             save_state({"collectors": {"pi": {}}}, ["pi"])
         monkeypatch.setattr(Path, "read_text", real)
         assert p.read_text() == good and not p.with_suffix(".corrupt").exists()
+
+
+def test_a_save_parses_nothing_while_the_file_is_as_this_process_left_it(monkeypatch) -> None:
+    disk = {"collectors": {"codex": {"off": 1}, "pi": {"off": 1}, "gone": {}}}
+    with _state_file(json.dumps(disk, separators=(",", ":"))) as p:
+        state = load_state()
+
+        def parsed(*_a, **_k):
+            raise AssertionError("the whole file was parsed again")
+        with monkeypatch.context() as mp:
+            mp.setattr(json, "loads", parsed)
+            mp.setattr(json.JSONDecoder, "raw_decode", parsed)
+            state["collectors"]["codex"]["off"] = 2
+            save_state(state, ["codex"])
+            with monkeypatch.context() as unchanged:
+                unchanged.setattr(os, "replace", lambda *_a: pytest.fail("an unchanged save wrote"))
+                save_state(state, ["codex", "pi"])
+            del state["collectors"]["gone"]
+            save_state(state, ["gone"])
+        assert p.read_text() == '{"collectors":{"codex":{"off":2},"pi":{"off":1}}}'
+
+
+def test_a_same_size_write_by_another_process_is_not_taken_for_ours() -> None:
+    # Inode, size and mtime can all repeat, so only the content may decide.
+    with _state_file('{"collectors":{"codex":{"off":1},"label":{"n":1}}}') as p:
+        state, was = load_state(), p.stat()
+        p.write_text('{"collectors":{"codex":{"off":1},"label":{"n":2}}}')
+        os.utime(p, ns=(was.st_atime_ns, was.st_mtime_ns))
+        state["collectors"]["codex"]["off"] = 5
+        save_state(state, ["codex"])
+        assert json.loads(p.read_text())["collectors"] == {"codex": {"off": 5}, "label": {"n": 2}}
+
+
+def test_our_own_text_with_something_after_it_is_a_corrupt_file() -> None:
+    with _state_file('{"collectors":{"codex":{"off":1},"pi":{}}}') as p:
+        state = load_state()
+        p.write_text(p.read_text() + "x")
+        save_state(state, ["codex"])
+        assert p.read_text() == '{"collectors":{"codex":{"off":1}}}'
+
+
+def test_a_failed_write_is_tried_again_by_the_next_save(monkeypatch) -> None:
+    with _state_file('{"collectors":{"codex":{"off":1}}}') as p:
+        state = load_state()
+        state["collectors"]["codex"]["off"] = 2
+        with monkeypatch.context() as mp:
+            mp.setattr(os, "replace", lambda *_a: (_ for _ in ()).throw(OSError(28, "disk full")))
+            with pytest.raises(OSError):
+                save_state(state, ["codex"])
+        assert json.loads(p.read_text())["collectors"]["codex"] == {"off": 1}
+        save_state(state, ["codex"])
+        assert json.loads(p.read_text())["collectors"]["codex"] == {"off": 2}

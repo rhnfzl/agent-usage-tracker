@@ -133,7 +133,7 @@ Files aut keeps on this machine:
 | `repo_key.salt`, `outcomes_cache.json` | next to the state file |
 | `state.corrupt` | next to the state file: a copy of a corrupt `state.json`, kept before aut starts clean. A `state.json` aut has no permission to read stops the run instead and is left as it is |
 | `state.lock` | next to the state file: an empty file, the advisory lock for one short watermark save, so overlapping `scan` and `label` runs keep each other's watermarks |
-| `usage-cache.sqlite3` | next to the state file (`AUT_USAGE_CACHE` sets another path, `off` disables it). `summary`, `overview` and `export` keep the usage rows parsed from log chunks unchanged for 10 minutes, so later reports parse only new or changed logs. An `aut` update empties it only for agents whose parser, or code that parser imports, changed. A report with many logs to parse uses up to 8 processes. It holds the same fields as `aut export`, log paths, and each log's read state as `state.json` does: full working directory, client name, session and call IDs, and repo, branch and ticket keys. Keys cached by `summary` or `overview` use a fixed public salt, so a guessed name can be tested against them: treat the file as private. It holds no prompt text. Deleting it is safe: the next report parses every log again |
+| `usage-cache.sqlite3` | next to the state file (`AUT_USAGE_CACHE` sets another path, `off` disables it). `summary`, `overview` and `export` keep the usage rows parsed from log chunks unchanged for 10 minutes, so later reports parse only new or changed logs. An `aut` update empties it only for agents whose parser, or code that parser imports, changed. A report with many logs to parse uses up to 8 processes. The first report after such an update parses those logs once more, which can take minutes when there are tens of thousands. `summary` and `overview` decode only cached rows within two days of the period they show; `export` decodes all of them. If copies of one event in two logs carry times more than two days apart, each period can count its own copy. The first and latest event time shown for a source can come from any copy of an event. It holds the same fields as `aut export`, log paths, and each log's read state as `state.json` does: full working directory, client name, session and call IDs, and repo, branch and ticket keys. Keys cached by `summary` or `overview` use a fixed public salt, so a guessed name can be tested against them: treat the file as private. It holds no prompt text. Deleting it is safe: the next report parses every log again |
 | `model_prices.json` | next to `config.toml`. Summary reads this file offline. Use `aut summary --prices FILE` to choose another local file |
 | `label.json` | next to `config.toml` |
 | `label-local.json` | next to `config.toml`; saved provisional local recipes, member revisions, coefficients, and cutoffs |
@@ -406,6 +406,17 @@ are tried in order with a 5 s connect timeout, and `scan.log` names the route th
 `Restart=on-failure`. Only the wrapper opens the tunnel:
 before running `aut outcomes`, `aut inspect` or another `pg_dsn` command by hand, open it
 yourself (`ssh -f -N -L <spec> <host>`).
+
+**A link that goes silent.** When the network drops without closing the connection, the wrapper's
+tunnel and each `aut git-days` remote end after about 75 s, and a direct `pg_dsn` connection that
+waits for a reply after about 60 s. The failed delivery or read is retried on a later run. These
+limits replace `ServerAliveInterval` and `ServerAliveCountMax` from `~/.ssh/config`. For Postgres,
+any `keepalives...` setting in the DSN turns the built-in ones off; one in a `pg_service.conf`
+file does not, and is replaced. A slow statement is not cut off while the server's machine still
+answers. A very slow upload through the tunnel can be: below about 2 kB/s, ssh's own check waits
+too long behind the data. Not covered: an ssh connection you already share
+through `ControlMaster`, and on Linux a direct connection that drops while rows are being sent
+(the system's own limit, often about 15 minutes, applies).
 
 **`transport.webhook_url is set but webhook_secret is missing`.** launchd and systemd do not
 see your shell's environment, so an `env:` value is empty there. Put the secret in

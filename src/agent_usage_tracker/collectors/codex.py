@@ -18,13 +18,15 @@ import copy
 import glob
 import json
 import os
+import re
 import shutil
 import subprocess
 from collections import Counter
 from contextlib import closing
 from datetime import datetime, timezone
+from itertools import chain, islice
 from pathlib import Path
-from typing import Any, Callable, Generator, Iterator, NamedTuple, Sequence, TypedDict
+from typing import Any, Callable, Generator, Iterable, Iterator, NamedTuple, Sequence, TypedDict
 
 from ..config import Config
 from ..diagnostics import observe_client
@@ -51,7 +53,7 @@ ARCHIVE_MAX_LINES = 50000
 _CLIENT = "codex_client"     # the usage cache's rows of rollout_client
 # One file's rows from its new lines: (path, its private watermark entry, offset read from,
 # the lines, the skipped counter).
-ChunkRows = Callable[[str, Any, int, list[bytes], Counter[str]], list[Row]]
+ChunkRows = Callable[[str, Any, int, Iterable[bytes], Counter[str]], list[Row]]
 
 
 class FileState(TypedDict, total=False):
@@ -140,20 +142,22 @@ def _stream_lines(path: str) -> Generator[bytes, None, None]:
         yield from fh
 
 
-def _archive_lines(path: str, start: int, max_lines: int) -> tuple[list[bytes], int, bool]:
-    """Up to `max_lines` lines of a compressed rollout after decompressed byte `start` (a line
-    boundary). Returns (lines, new decompressed offset, whether the archive ended)."""
-    lines: list[bytes] = []
-    consumed = 0
+def _archive_lines(path: str, cur: dict[str, Any], max_lines: int) -> Iterator[bytes]:
+    """Up to `max_lines` lines of a compressed rollout after the decompressed byte cur["off"] (a
+    line boundary), as they are decompressed. After the last one the new offset, and whether the
+    archive ended, are in the entry `cur`."""
+    start, consumed, count = safe_int(cur.get("off")), 0, 0
     with closing(_decompressed(path)) as stream:
         for raw in stream:
             consumed += len(raw)
             if consumed <= start:
                 continue
-            lines.append(raw)
-            if len(lines) >= max_lines:
-                return lines, consumed, False
-    return lines, consumed, True
+            yield raw
+            count += 1
+            if count >= max_lines:
+                cur["off"] = consumed
+                return
+    cur["off"], cur["complete"] = consumed, True
 
 
 def _archive_batches(paths: list[str], files: dict[str, Any], chunk_rows: ChunkRows,
@@ -186,19 +190,21 @@ def _archive_batches(paths: list[str], files: dict[str, Any], chunk_rows: ChunkR
             cur, events = hit.entry, hit.rows
             skipped.update(hit.skipped)
         else:
+            before = skipped.copy()
             try:
-                lines, new_off, complete = _archive_lines(path, start, max_lines)
+                lines = _archive_lines(path, cur, max_lines)
+                first = list(islice(lines, 1))
+                events = chunk_rows(path, cur, start, chain(first, lines), skipped)
             except OSError:
+                skipped.clear()
+                skipped.update(before)
                 skipped["unreadable"] += 1
                 continue
-            cur["off"], cur["complete"] = new_off, complete
-            before = skipped.copy()
-            events = chunk_rows(path, cur, start, lines, skipped)
             rows = usage_rows(events) if cache and settled(st) else None
             if cache and rows is not None:
                 cache.put(NAME, path, start, fingerprint,
-                          CachedChunk(new_off, cur, skipped - before, rows))
-                head = parse_record(lines[0]) if start == 0 and lines else None
+                          CachedChunk(cur["off"], cur, skipped - before, rows))
+                head = parse_record(first[0]) if start == 0 and first else None
                 if head:        # so rollout_client need not open the archive again
                     cache.put(_CLIENT, path, 0, _client_fingerprint(cache, path, st),
                               CachedChunk(0, _client_of(head), Counter(), []))
@@ -323,7 +329,8 @@ def _set_meta(cur: FileState, p: dict[str, Any], keys: RepoKeys) -> None:
 
 def _meta_link(p: dict[str, Any], keys: RepoKeys) -> dict[str, Any]:
     g = dict_or_empty(p.get("git"))
-    rk = keys.of_cwd(p.get("cwd"))
+    # No usage row carries a repo key, so a usage report does not start git for one.
+    rk = None if usage_only() else keys.of_cwd(p.get("cwd"))
     if not rk and isinstance(g.get("repository_url"), str):
         try:
             rk = keys.of(repo_identity(g["repository_url"]))
@@ -516,16 +523,18 @@ class ParsedRecord(NamedTuple):
     copied: bool
 
 
-def parsed_records(lines: list[bytes], off: int, cur: FileState,
-                   skipped: Counter[str]) -> list[ParsedRecord]:
+def parsed_records(lines: Iterable[bytes], off: int, cur: FileState,
+                   skipped: Counter[str]) -> Iterator[ParsedRecord]:
     """Each new line that has a payload. A forked child's file
     opens with a copy of its parent's history: lines before the first meta's
     subagent_history_start_ordinal (0-based). `skip` is how many copied lines are still unread.
-    Only a fork: a spawned child can carry an ordinal too, with no copy."""
-    recs = []
+    Only a fork: a spawned child can carry an ordinal too, with no copy. An empty line stands for
+    a dropped record (_rowless) and still counts as one."""
     skip = cur.pop("skip", 0)
     for i, raw in enumerate(lines):
         copied, skip = skip > 0, max(skip - 1, 0)
+        if not raw:
+            continue
         o = parse_record(raw)
         if o is None:
             skipped["malformed"] += 1
@@ -535,10 +544,48 @@ def parsed_records(lines: list[bytes], off: int, cur: FileState,
             if not off and not i and o.get("type") == "session_meta" and p.get("forked_from_id"):
                 skip = max(safe_int(p.get("subagent_history_start_ordinal")) - 1, 0)
                 copied = True
-            recs.append(ParsedRecord(o, o.get("type"), p, copied))
+            yield ParsedRecord(o, o.get("type"), p, copied)
     if skip:
         cur["skip"] = skip
-    return recs
+
+
+# Codex writes a record's type, then its payload's, before the rest, so the head of the line tells both.
+_HEAD = re.compile(rb'\{"timestamp":"[^"\\]{1,40}",(?:"ordinal":\d{1,20},)?"type":"([a-z_]+)",'
+                   rb'(?:"payload":\{"type":"([a-z_]+)")?')
+
+
+def _rowless(raw: bytes, usage: bool) -> bool:
+    """A record that yields no row and need not be parsed: a compaction's copy of the history (one
+    line of tens of MB) and, when only `usage` rows are read, a model item. Any other key order is
+    parsed, and so is a line that swallowed another record or does not end in a brace: it still
+    counts as malformed. A line damaged elsewhere, or that lost only its last brace, does not."""
+    head = _HEAD.match(raw)
+    return (head is not None and (head[1] == b"compacted" or usage and head[1] == b"response_item")
+            and raw.endswith(b"}\n") and raw.find(b'{"timestamp":"', 1) < 0)
+
+
+def _is_user_message(raw: bytes) -> bool:
+    head = _HEAD.match(raw)
+    if head and (head[1] != b"event_msg" or head[2] not in (None, b"user_message")):
+        return False
+    if b"user_message" not in raw and b"\\u" not in raw:   # an escape could spell it
+        return False
+    o = parse_record(raw)
+    return (o is not None and o.get("type") == "event_msg"
+            and dict_or_empty(o.get("payload")).get("type") == "user_message")
+
+
+def _note_user_message(lines: Iterable[bytes], cur: FileState) -> Iterator[bytes]:
+    """The same lines, with cur["has_um"] set first if one of them is a user_message: the rows of
+    the lines before it depend on that. Lines are held only until it is found."""
+    lines, held = iter(lines), []
+    if not cur.get("has_um"):
+        for raw in lines:
+            held.append(raw)
+            if _is_user_message(raw):
+                cur["has_um"] = True
+                break
+    return chain(held, lines)
 
 
 def _note_session_meta(payload: dict[str, Any], cur: FileState, keys: RepoKeys) -> None:
@@ -630,18 +677,19 @@ def _prompt_rows(o: dict[str, Any], prompt: tuple[str, int], cur: FileState, pat
     ]
 
 
-def _chunk_rows(path: str, recs: list[ParsedRecord], cur: FileState, keys: RepoKeys,
+def _chunk_rows(path: str, lines: Iterable[bytes], off: int, cur: FileState, keys: RepoKeys,
                 skipped: Counter[str], imports: dict[str, datetime] | None = None) -> list[Row]:
-    """All rows of one file's new records; updates `cur`, the private copy of its watermark entry."""
+    """All rows of one file's new lines; updates `cur`, the private copy of its watermark entry.
+    Records are parsed one at a time: a chunk of them takes several times the log's size."""
+    record_activity = not usage_only()
+    kept: Iterator[bytes] = (b"" if _rowless(raw, not record_activity) else raw for raw in lines)
     # shortcut: judged per chunk (plus earlier chunks of the file), so an older-format turn
     # split exactly between its UserMessage item and its user_message counts twice; older
     # files are complete on disk and read in one chunk, upgrade if that changes.
-    if any(t == "event_msg" and p.get("type") == "user_message" for _o, t, p, _c in recs):
-        cur["has_um"] = True
+    kept = _note_user_message(kept, cur)
     act = _Activity(cur, path, keys)
-    record_activity = not usage_only()
     events: list[Row] = []
-    for o, t, p, copied in recs:
+    for o, t, p, copied in parsed_records(kept, off, cur, skipped):
         try:
             previous_turn = cur.get("turn")
             _note_context(t, p, copied, cur, keys)
@@ -706,15 +754,17 @@ def rollout_client(path: str) -> dict[str, Any]:
     head = rollout_head(path)
     client = _client_of(head) if head else {}
     if cache and keep and head:     # an unreadable rollout is tried again by the next report
-        cache.put(_CLIENT, path, 0, fingerprint, CachedChunk(0, client, Counter(), []))
+        cache.put(_CLIENT, path, 0, fingerprint, CachedChunk(0, client, Counter(), []),
+                  costly=path.endswith(".zst"))
     return client
 
 
-def _prepare_import(path: str, cur: FileState, off: int, keys: RepoKeys,
+def _prepare_import(path: str, cur: FileState, off: int, first: bytes, keys: RepoKeys,
                     imports: dict[str, datetime]) -> None:
     sid = (cur.get("meta") or {}).get("id")
     if not isinstance(sid, str):
-        head = rollout_head(path)
+        # A chunk from byte 0 holds the first record, so an archive is not decompressed again for it.
+        head = parse_record(first) if first and not off else rollout_head(path)
         payload = head.get("payload") if head else None
         sid = payload.get("id") or payload.get("session_id") if isinstance(payload, dict) else None
     if not isinstance(sid, str) or sid not in imports:
@@ -745,8 +795,7 @@ def _prepare_import(path: str, cur: FileState, off: int, keys: RepoKeys,
                     lines.append(line)
                     consumed += len(line)
                     if len(lines) == 1000 or consumed == off:
-                        records = parsed_records(lines, chunk_start, prior, Counter())
-                        _chunk_rows(path, records, prior, keys, Counter(), imports)
+                        _chunk_rows(path, lines, chunk_start, prior, keys, Counter(), imports)
                         lines = []
                         chunk_start = consumed
             cur["act"] = prior.get("act", {})
@@ -777,12 +826,14 @@ def collect(cfg: Config, wm: dict[str, Any]) -> Iterator[Batch]:
     imports = imported_until(cfg.home)
     _upgrade_state(wm, keys)
 
-    def chunk_rows(path: str, cur: FileState, off: int, lines: list[bytes],
+    def chunk_rows(path: str, cur: FileState, off: int, lines: Iterable[bytes],
                    skipped: Counter[str]) -> list[Row]:
         if imports:
-            _prepare_import(path, cur, off, keys, imports)
-        events = _chunk_rows(path, parsed_records(lines, off, cur, skipped), cur, keys, skipped,
-                             imports)
+            lines = iter(lines)
+            first = next(lines, b"")
+            _prepare_import(path, cur, off, first, keys, imports)
+            lines = chain([first], lines) if first else lines
+        events = _chunk_rows(path, lines, off, cur, keys, skipped, imports)
         _trim_state(cur)
         return events
 

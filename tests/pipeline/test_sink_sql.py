@@ -13,10 +13,14 @@ from __future__ import annotations
 import ipaddress
 import json
 import os
+import random
 import shutil
 import subprocess  # nosec B404 # fixed argv, the shipped apply script
 import sysconfig
+import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from decimal import Decimal
@@ -149,6 +153,54 @@ def test_covered_snapshots_update_legacy_rows_without_duplicate_timestamps(dsn):
     assert len(rows) == 1
     assert rows[0][0] == T0
     assert rows[0][1] == corrected.attrs
+
+
+def _snapshot(eid: str, calls: int) -> ActivityEvent:
+    return _activity(eid, "turn", tool_calls=calls, tool_errors=0,
+                     revision_sources=[f"s{i:02}" for i in range(calls)])
+
+
+def _calls(dsn: str, prefix: str) -> list[tuple[str, int]]:
+    with connect(dsn) as conn:
+        return conn.execute("SELECT event_id, (attrs->>'tool_calls')::int FROM agents.activity_event "
+                            "WHERE starts_with(event_id, %s) ORDER BY 1", (prefix,)).fetchall()
+
+
+def test_a_repeated_snapshot_in_one_batch_is_one_row_with_the_largest_copy(dsn):
+    from dataclasses import replace
+    later = replace(_snapshot("dup-turn", 3), ts=(T0 + timedelta(minutes=1)).isoformat())
+    push.send_activity_rows(dsn, [_snapshot("dup-turn", 1), later, _snapshot("dup-turn", 2)])
+    assert _calls(dsn, "dup-turn") == [("dup-turn", 3)]
+
+
+def test_a_writer_that_waited_for_the_lock_sees_what_the_other_one_committed(dsn):
+    """Lock and read must stay two statements: one statement would read from before the wait."""
+    with ThreadPoolExecutor(1) as pool, connect(dsn) as first, connect(dsn) as watch:
+        with first.cursor() as cur:
+            push._write_activities(cur, [asdict(_snapshot("wait-turn", 1))])
+        second = pool.submit(push.send_activity_rows, dsn, [_snapshot("wait-turn", 2)])
+        try:
+            deadline = time.monotonic() + 30
+            while not watch.execute("SELECT 1 FROM pg_locks WHERE locktype = 'advisory' "
+                                    "AND NOT granted").fetchone():
+                assert not second.done() and time.monotonic() < deadline
+                time.sleep(0.01)
+        finally:
+            first.commit()                  # also frees the second writer when the wait fails
+        second.result(timeout=30)
+    assert _calls(dsn, "wait-turn") == [("wait-turn", 2)]
+
+
+def test_concurrent_snapshot_writers_keep_the_largest_copy_of_every_turn(dsn):
+    """Batches name the same turns in different orders: no deadlock, no lost or repeated row."""
+    def write(writer: int) -> None:
+        for calls in range(1 + writer % 2, 9, 2):
+            turns = [_snapshot(f"race-{i:02}", calls) for i in range(40)]
+            push.send_activity_rows(dsn, turns[::-1] if writer % 4 > 1 else turns)
+
+    with ThreadPoolExecutor(4) as pool:
+        list(pool.map(write, range(4)))
+    assert _calls(dsn, "race-") == [(f"race-{i:02}", 8) for i in range(40)]
 
 
 def test_insert_only_writer_defers_corrections_until_column_grant(dsn):
@@ -1192,3 +1244,165 @@ def test_episode_watermark_waits_for_each_source_scan_finished_before_the_rebuil
                          (machine, rebuild_machine))
             conn.execute("DELETE FROM agents.event_session WHERE machine = %s", (machine,))
             conn.commit()
+
+
+# The split as it was: five rows per usage row, then one group per day and token type.
+SPLIT_PER_ROW = """
+SELECT time_bucket('1 day', ts, current_setting('TimeZone')) AS time, t.kind AS metric,
+       sum(t.val) AS tokens
+FROM agents.usage_event e
+CROSS JOIN LATERAL (VALUES
+  ('input', e.input_tokens),
+  ('output_excl_reasoning', e.output_tokens - coalesce(e.reasoning_tokens, 0)),
+  ('cache_read', e.cache_read_tokens), ('cache_write', e.cache_write_tokens),
+  ('reasoning', coalesce(e.reasoning_tokens, 0))) AS t(kind, val)
+WHERE machine = 'day-panels'
+GROUP BY 1, t.kind ORDER BY time ASC, metric ASC"""
+
+
+def test_day_panels_keep_their_numbers_and_split_days_instead_of_rows(dsn):
+    dashboard = json.loads((SINK_STACK / "grafana/dashboards/agents-usage.json").read_text())
+    panels = {p["id"]: p["targets"][0]["rawSql"] for p in dashboard["panels"]
+              if p["id"] in (6, 9, 10, 11, 12)}
+    for panel_id, sql in panels.items():
+        sql = sql.replace("$__timeFilter(ts)", "ts BETWEEN '2026-10-01Z' AND '2026-11-30Z'")
+        for field, values in (("machine", "'day-panels'"), ("agent", "'claude_code','codex'"),
+                              ("model", "'m','unknown'")):
+            sql = sql.replace("${" + field + ":sqlstring}", values)
+        panels[panel_id] = sql
+    split = panels[11]
+
+    with connect(dsn) as conn:
+        # Every 30 minutes across the days the clocks go back in Amsterdam and the Azores.
+        # The first days have no reasoning count at all, which must still show as 0.
+        conn.execute("""
+            INSERT INTO agents.usage_event (event_id, ts, machine, agent, kind, model, input_tokens,
+                output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, total_tokens)
+            SELECT 'day-panels-' || i, '2026-10-22Z'::timestamptz + i * interval '30 minutes',
+                   'day-panels', CASE WHEN i % 3 = 0 THEN 'codex' ELSE 'claude_code' END,
+                   CASE WHEN i % 7 = 0 THEN 'human' ELSE 'agent' END,
+                   CASE WHEN i % 5 > 0 THEN 'm' END,
+                   i, 2 * i, 3 * i, 4 * i, CASE WHEN i % 3 = 0 AND i > 200 THEN i END, 10 * i
+            FROM generate_series(1, 600) i""")
+        for zone in ("Europe/Amsterdam", "America/Sao_Paulo", "Asia/Kolkata", "UTC"):
+            conn.execute("SELECT set_config('TimeZone', %s, true)", (zone,))
+            for sql in panels.values():
+                old = SPLIT_PER_ROW if sql is split else sql.replace(
+                    "date_trunc('day', ts)", "time_bucket('1 day', ts, current_setting('TimeZone'))")
+                result, expected = conn.execute(sql), conn.execute(old)
+                assert [c.name for c in result.description] == [c.name for c in expected.description]
+                rows = result.fetchall()
+                assert rows == expected.fetchall()
+                assert rows
+
+        # The Azores repeat the hour after midnight. time_bucket put its first pass in the day before.
+        conn.execute("SET LOCAL TimeZone = 'Atlantic/Azores'")
+        days = [(time.date(), tokens) for time, metric, tokens in conn.execute(split)
+                if metric == "input"]
+        assert days == conn.execute(
+            "SELECT ts::date, sum(input_tokens) FROM agents.usage_event "
+            "WHERE machine = 'day-panels' GROUP BY 1 ORDER BY 1").fetchall()
+
+        plan = conn.execute("EXPLAIN (ANALYZE, FORMAT JSON) " + split).fetchone()[0][0]["Plan"]
+        conn.rollback()  # leave no rows for other tests
+
+    def nodes(node):
+        yield node
+        for child in node.get("Plans", []):
+            yield from nodes(child)
+
+    assert [n["Actual Loops"] for n in nodes(plan) if n["Node Type"] == "Values Scan"] == [len(days)]
+
+
+def _follow_through(activity, shipped, commits):
+    """The rule, one commit at a time: the last episode shipped strictly before the commit, and more
+    than 30 days from it to the repo's first activity strictly after it."""
+    def quiet(repo, ts):
+        last = max((s for r, s in shipped if r == repo and s < ts), default=None)
+        return last is not None and min(a for r, a in activity if r == repo and a > last) \
+            > last + timedelta(days=30)
+    return sorted((ts, repo or "", quiet(repo, ts)) for repo, ts in commits)
+
+
+def _rows_read(plan: dict) -> int:
+    seen = sum(plan.get(k, 0) for k in ("Actual Rows", "Rows Removed by Filter",
+                                        "Rows Removed by Join Filter")) * plan["Actual Loops"]
+    return int(seen) + sum(map(_rows_read, plan.get("Plans", ())))
+
+
+def _check_follow_through(dsn, activity, shipped, extra=()):
+    """Compare the view with the rule. activity: (repo, day, kind); shipped: (repo, day); extra:
+    activity the view must leave out of the answer, as (repo, day, kind, session, sha)."""
+    def at(day):
+        return T0 + timedelta(days=day)
+    rows = [(r, d, k, "ft", f"{i:07x}") for i, (r, d, k) in enumerate(activity)] + list(extra)
+    with connect(dsn) as conn:
+        conn.execute("SET LOCAL timezone = 'UTC'")
+        for table in ("activity_event", "event_session", "episode", "commit_outcome"):
+            conn.execute(f"DELETE FROM agents.{table}")
+        with conn.cursor() as cur:
+            cur.executemany(
+                "INSERT INTO agents.activity_event (event_id, ts, machine, agent, kind, session_id, "
+                "attrs) VALUES (%s, %s, 't', 'claude_code', %s, %s, %s)",
+                [(f"ft{i}", at(d), k, session,
+                  json.dumps({"repo_key": r} | ({"sha": sha} if k == "commit" else {})))
+                 for i, (r, d, k, session, sha) in enumerate(rows)])
+            for repo, day in shipped:
+                episode_id = uuid.uuid4()
+                cur.execute("INSERT INTO agents.episode VALUES (%s, %s, %s, 1, 1, 1, 1, 0, "
+                            "'shipped', 'git', false)", (episode_id, at(day), at(day)))
+                cur.execute("INSERT INTO agents.episode_member VALUES (%s, 'ft', 'seed', %s)",
+                            (episode_id, [repo]))
+        conn.execute("INSERT INTO agents.event_session (event_id, machine, agent, session_id, "
+                     "run_origin) VALUES ('ft', 't', 'claude_code', 'ft-scripted', 'subagent')")
+        conn.execute("INSERT INTO agents.commit_outcome VALUES ('5bbbbbb', 'k', 'superseded', "
+                     "NULL, %s)", (T0,))
+        for table in ("activity_event", "episode", "episode_member"):
+            conn.execute(f"ANALYZE agents.{table}")
+        got = conn.execute("SELECT ts, coalesce(repo_key, ''), follow_through "
+                           "FROM agents.follow_through_commit").fetchall()
+        plan = conn.execute("EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) "
+                            "SELECT * FROM agents.follow_through_commit").fetchone()[0][0]["Plan"]
+        conn.rollback()
+    counted = [(r, at(d)) for r, d, _k, session, _sha in rows if r and session == "ft"]
+    assert sorted(got) == _follow_through(counted, [(r, at(d)) for r, d in shipped],
+                                          [(r, at(d)) for r, d, k in activity if k == "commit"])
+    return got, _rows_read(plan)
+
+
+def test_follow_through_counts_a_commit_only_after_more_than_30_quiet_days(dsn):
+    got, _ = _check_follow_through(
+        dsn,
+        [("quiet", -1, "commit"), ("quiet", 31, "commit"), ("quiet", 32, "commit"),
+         ("exactly-30", 30, "commit"),
+         ("busy", 1, "link"), ("busy", 40, "commit"),
+         ("active-as-it-shipped", 0, "link"), ("active-as-it-shipped", 31, "commit"),
+         ("commit-as-the-next-one-shipped", 40, "commit"),
+         ("shipped-again", 36, "commit"), ("two-episodes-at-once", 31, "commit"),
+         ("never-shipped", 50, "commit"), (None, 60, "commit"), ("", 61, "commit"),
+         ("scripted-between", 31, "commit"), ("superseded-between", 31, "commit")],
+        [("quiet", 0), ("exactly-30", 0), ("busy", 0), ("active-as-it-shipped", 0),
+         ("commit-as-the-next-one-shipped", 0), ("commit-as-the-next-one-shipped", 40),
+         ("shipped-again", 0), ("shipped-again", 35), ("two-episodes-at-once", 0),
+         ("two-episodes-at-once", 0), ("scripted-between", 0), ("superseded-between", 0),
+         ("no-activity-since", 0)],
+        [("quiet", 33, "commit", "ft", "0000001ABC"),              # the same commit, logged again
+         ("scripted-between", 1, "commit", "ft-scripted", "5aaaaaa"),
+         ("superseded-between", 1, "commit", "ft", "5bbbbbb")])    # gone from git, still activity
+    assert sorted((repo, (ts - T0).days) for ts, repo, follow in got if follow) == [
+        ("active-as-it-shipped", 31), ("commit-as-the-next-one-shipped", 40), ("quiet", 31),
+        ("quiet", 32), ("scripted-between", 31), ("two-episodes-at-once", 31)]
+
+
+def test_follow_through_reads_a_busy_repo_a_fixed_number_of_times(dsn):
+    rng = random.Random(7)
+    kinds = ("commit", "link", "pr")
+    # Whole days, so that activity and shipped episodes often fall on the same instant.
+    activity = [(f"r{r}", rng.randrange(400), rng.choice(kinds)) for r in range(40) for _ in range(8)]
+    shipped = [(f"r{r}", rng.randrange(400)) for r in range(40) for _ in range(4)]
+    activity += [("busy", rng.randrange(400), rng.choice(kinds)) for _ in range(1500)]
+    shipped += [("busy", rng.randrange(400)) for _ in range(300)]
+    got, read = _check_follow_through(dsn, activity, shipped)
+    assert {follow for *_, follow in got} == {True, False}
+    # A lookup per shipped episode or per commit reads far more than 100 times the input here.
+    assert read < 40 * (len(activity) + len(shipped))

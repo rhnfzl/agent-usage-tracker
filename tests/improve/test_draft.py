@@ -3,6 +3,7 @@
 import json
 import os
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -135,6 +136,17 @@ def test_managed_spans_hidden_and_uncrossable(setup, monkeypatch):
     monkeypatch.setattr(draft.adapters, "invoke", invoke)
     assert draft.run(store, home=home)["proposals"] == []
     assert all("private-block" not in p and "[managed block: do not edit]" in p for p in seen)
+
+
+def test_hiding_secret_lines_stays_fast_and_leaves_other_lines():
+    # the patterns are used here without redact(); many token starts in one run were quadratic
+    start = time.monotonic()
+    assert draft._visible("keep\n" + "-eyJa" * 80_000 + "\n") == (
+        "keep\n[redacted line: do not edit]\n")
+    assert time.monotonic() - start < 10
+    token = "eyJ" + "hbGci.eyJ" + "zdWIi.c2ln"
+    assert draft._visible(f"-eyJa.b\nid-{token}\nlast\n") == (
+        "-eyJa.b\n[redacted line: do not edit]\nlast\n")
 
 
 def test_excerpts_opt_in_and_remote_failover_never_inherits_local_events(setup, monkeypatch):

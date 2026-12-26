@@ -21,7 +21,7 @@ import re
 import time
 from collections import Counter
 from pathlib import Path
-from typing import Any, Iterator, TypedDict
+from typing import Any, Iterable, Iterator, TypedDict
 
 from ..config import Config
 from ..event import (Row, ActivityKind, Batch, ActivityEvent, CollectorUnavailable, EventSession,
@@ -311,7 +311,7 @@ def _advance_session(o: dict[str, Any], hdr: dict[str, Any], cur: FileState, is_
     return EventSession(hdr["id"], hdr["parent"], "unknown", cur.get("turn"))
 
 
-def _chunk_rows(path: str, lines: list[bytes], cur: FileState, keys: RepoKeys,
+def _chunk_rows(path: str, lines: Iterable[bytes], cur: FileState, keys: RepoKeys,
                 skipped: Counter[str]) -> list[Row]:
     """All rows of one file's new lines; updates `cur`, the private copy of its watermark entry."""
     hdr = cur.get("hdr") or header({}, path)
@@ -386,7 +386,7 @@ def collect(cfg: Config, wm: dict[str, Any]) -> Iterator[Batch]:
     _upgrade_state(wm)
     keys = RepoKeys(cfg.repo_key_salt)
 
-    def chunk_rows(path: str, cur: FileState, _off: int, lines: list[bytes],
+    def chunk_rows(path: str, cur: FileState, _off: int, lines: Iterable[bytes],
                    skipped: Counter[str]) -> list[Row]:
         events = _chunk_rows(path, lines, cur, keys, skipped)
         events += _idle_snapshot(path, cur, keys)

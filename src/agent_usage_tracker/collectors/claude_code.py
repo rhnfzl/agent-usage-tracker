@@ -13,13 +13,14 @@ intended cross-check for that.
 
 from __future__ import annotations
 
-import glob
 import os
 import re
 import time
+from _thread import start_new_thread
 from collections import Counter
 from datetime import datetime
 from pathlib import Path
+from queue import Empty, SimpleQueue
 from typing import Any, Iterable, Iterator, NamedTuple, TypedDict
 
 from ..config import Config
@@ -67,8 +68,7 @@ def projects_dirs(home: Path) -> list[Path]:
 
 def main_session_files(home: Path) -> list[str]:
     """Main sessions only (<project>/<id>.jsonl); subagents sit deeper and number tens of thousands."""
-    return [path for root in projects_dirs(home)
-            for path in glob.glob(str(root / "*" / "*.jsonl"))]
+    return [path for root in projects_dirs(home) for path in _log_files(root, deep=False)]
 
 
 def project_session_files(home: Path, project: str) -> list[str]:
@@ -77,33 +77,87 @@ def project_session_files(home: Path, project: str) -> list[str]:
     return [str(f) for root in projects_dirs(home) for f in (root / name).glob("*.jsonl")]
 
 
-def _log_files(root: Path) -> list[str]:
-    """What glob finds for <root>/**/*.jsonl, in its order, but each folder is read once, not twice.
-    A linked folder is followed, but not again below itself, so a link loop ends."""
+_Folder = tuple[str, tuple[str, ...]]   # a path, and the link targets followed to reach it
+_LIST_THREADS = 8
+
+
+def _read_folder(folder: _Folder) -> tuple[list[str], list[_Folder]]:
+    """Its *.jsonl entries, and the folders in it."""
+    path, followed = folder
     found: list[str] = []
-    stack: list[tuple[str, tuple[str, ...]]] = [(str(root), (os.path.realpath(root),))]
-    while stack:
-        folder, followed = stack.pop()
-        inner = []
-        try:
-            with os.scandir(folder) as entries:
-                for entry in entries:
-                    if entry.name.startswith("."):
-                        continue
-                    if os.path.normcase(entry.name).endswith(".jsonl"):
-                        found.append(entry.path)
-                    try:
-                        if entry.is_symlink():
-                            target = os.path.realpath(entry.path)
-                            if target not in followed and os.path.isdir(target):
-                                inner.append((entry.path, (*followed, target)))
-                        elif entry.is_dir():
-                            inner.append((entry.path, followed))
-                    except OSError:     # one bad entry must not hide the rest of the folder
-                        continue
-        except OSError:     # glob passes over an unreadable folder too
-            pass
-        stack += reversed(inner)
+    inner: list[_Folder] = []
+    try:
+        with os.scandir(path) as entries:
+            for entry in entries:
+                if entry.name.startswith("."):
+                    continue
+                if os.path.normcase(entry.name).endswith(".jsonl"):
+                    found.append(entry.path)
+                try:
+                    if entry.is_symlink():
+                        target = os.path.realpath(entry.path)
+                        if target not in followed and os.path.isdir(target):
+                            inner.append((entry.path, (*followed, target)))
+                    elif entry.is_dir():
+                        inner.append((entry.path, followed))
+                except OSError:     # one bad entry must not hide the rest of the folder
+                    continue
+    except OSError:     # glob passes over an unreadable folder too
+        pass
+    return found, inner
+
+
+def _log_files(root: Path, *, deep: bool = True) -> list[str]:
+    """What glob finds for <root>/**/*.jsonl (<root>/*/*.jsonl if not `deep`), in its order, but
+    each folder is read once, not twice. A linked folder is followed, but not again below itself,
+    so a link loop ends. Threads read the projects: opening a folder is mostly waiting for the disk
+    or a virus scanner."""
+    top, projects = _read_folder((str(root), (os.path.realpath(root),) if deep else ()))
+    found = top if deep else []
+    listings: list[list[str]] = [[]] * len(projects)
+    todo = list(enumerate(projects))
+    done: SimpleQueue[tuple[int, list[str] | BaseException]] = SimpleQueue()
+    stop = False
+
+    def read_projects() -> None:
+        while not stop:
+            try:
+                i, project = todo.pop()
+            except IndexError:
+                return
+            files: list[str] = []
+            stack = [project]
+            try:
+                while stack and not stop:
+                    here, inner = _read_folder(stack.pop())
+                    files += here
+                    if deep:
+                        stack += reversed(inner)
+            except BaseException as exc:    # the waiting thread raises it
+                done.put((i, exc))
+            else:
+                done.put((i, files))
+
+    # No thread pool: its locks, and Thread's, are Python code. A Ctrl-C or a deadline that lands in
+    # there can leave one locked, and then a thread hangs the exit. These calls are C, and nothing
+    # waits for the threads.
+    try:
+        for _ in projects[:_LIST_THREADS]:
+            start_new_thread(read_projects, ())
+        waiting = len(projects)
+        while waiting:
+            try:
+                i, files = done.get(timeout=.2)     # Windows ignores Ctrl-C during an endless wait
+            except Empty:
+                continue
+            if isinstance(files, BaseException):
+                raise files
+            listings[i] = files
+            waiting -= 1
+    finally:        # each thread ends after the folder it is reading
+        stop = True
+    for files in listings:
+        found += files
     return found
 
 
@@ -432,7 +486,7 @@ def _old_loop_before(path: str, off: int) -> bool:
     return False
 
 
-def _chunk_rows(path: str, base: Path, lines: list[bytes], from_start: bool, cur: FileState,
+def _chunk_rows(path: str, base: Path, lines: Iterable[bytes], from_start: bool, cur: FileState,
                 keys: RepoKeys, skipped: Counter[str]) -> list[Row]:
     """All rows of one file's new lines, read from byte 0 or not; updates `cur`, the private copy
     of its watermark entry."""
@@ -506,7 +560,7 @@ def collect(cfg: Config, wm: dict[str, Any]) -> Iterator[Batch]:
     _upgrade_state(wm)
     keys = RepoKeys(cfg.repo_key_salt)   # cwd -> repo_key cached once per collect() pass
 
-    def chunk_rows(path: str, cur: FileState, off: int, lines: list[bytes],
+    def chunk_rows(path: str, cur: FileState, off: int, lines: Iterable[bytes],
                    skipped: Counter[str]) -> list[Row]:
         if "old_loop_seen" not in cur:
             cur["old_loop_seen"] = _old_loop_before(path, off)

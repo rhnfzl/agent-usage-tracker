@@ -174,7 +174,7 @@ else:                           # so that a failed test leaves nothing behind
                            env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)})
     assert run.stdout is not None
     first = scoring = run.stdout.readline()
-    while scoring == first:                     # until the second worker has a model too
+    while first and scoring == first:           # until the second worker has a model too
         scoring = run.stdout.readline()
     run.kill()
     rest = run.communicate(timeout=20)[0]       # stdout closes when the last worker has ended

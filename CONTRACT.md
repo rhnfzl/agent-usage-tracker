@@ -482,12 +482,20 @@ a linked worktree, so a separate repository there (or a submodule's checkout) is
   failed read, unless git says no repository is there at all. Such a git failure is counted as
   `repo_unreadable` or `survival_failed` in the run's report. A run with any `repo_unreadable`,
   `fetch_failed`, `gh_failed` or `survival_failed` sends a `degraded` heartbeat with error
-  `GitReadFailed`, prints the counts on stderr and still exits 0.
+  `GitReadFailed`, prints the counts on stderr, saves what it finished and exits 1.
 - `--fetch` (or `outcome_fetch = true`) runs `git fetch --upload-pack=git-upload-pack --quiet
   --no-tags --no-auto-maintenance --no-write-fetch-head --no-recurse-submodules origin` only in
   a clone whose origin's repo_key a commit row carries (eight at a time, 30 s
   each, then SIGTERM so git removes its locks; a failure is retried once on its own, then skipped and counted) and turns on the
-  gh lookup. A gh answer already cached still counts without it, needing no network. Without it,
+  gh lookup. A gh lookup waits 30 s too, with no retry.
+  A host that never answers is not asked for every clone. After eight timeouts and no answer in
+  this run, its calls go one at a time, another repo each time where there is one. One answer and
+  the host is asked as usual for the rest of the run. Three of those lone calls timing out, and the
+  rest of its clones and retries are skipped. The host is the scheme, name and port of origin, so
+  ssh and https to one name are apart. gh lookups follow the same rule. A failure that comes back
+  in time (a deleted remote, no login) is neither an answer nor a timeout. What was not asked
+  counts as `fetch_failed` or `gh_failed`, exactly like a call that failed.
+  A gh answer already cached still counts without `--fetch`, needing no network. Without `--fetch`,
   any other commit whose GitHub PR was squash-merged ends `abandoned`, so set
   `outcome_fetch = true` on the machine that runs the nightly job. A dry run reads the sink and the clones as they are and changes nothing: no
   rows, no cache, no heartbeat, no new `repo_key.salt`, no fetch and no gh even with `--fetch` or `outcome_fetch` (so a
@@ -672,6 +680,26 @@ A private `git-days-sources.json` beside the watermark retains salted commit ide
 source's last complete date range. Successful reads accumulate without counting shared commits twice.
 The cache uses the repository salt and binds the author policy, exclusions, start date and time zone.
 Restore the cache and salt together. Policy changes require a deliberate full-source reset.
+
+The cache also keeps the commits of each object store under a salted digest of its path and
+its refs: every file under `refs`, packed refs or reftable, each worktree's `HEAD` and own refs, the
+shallow list, grafts, the config, and the names of its packs. While the digest stays the same, a run
+takes the kept commits and starts no git for that store. It counts as read, also for `complete` and
+`last_ok`. Git reads the store as before when any of these files cannot be read or is not a regular
+file, when the store has alternates, an included config or refs kept elsewhere, or when its last read
+failed, gave a warning, or ended with a different digest than it began with.
+Unchanged refs name the same commits, so losing objects cannot make kept counts wrong. A lost or added
+pack makes git read the store again, and a failed read then makes the run partial. A lost loose object,
+or damage inside a pack, is not noticed until a ref or a pack changes. `--allow-lower` ignores the kept
+stores and reads everything.
+
+A remote source follows the same rules over at most two `ssh` calls that share one time limit. The first
+finds the clones and returns a `cksum` line for each of those files, with paths and pack names but no
+contents, and starts no git for a store. The second reads only the stores that are new or changed, then
+takes the checksums again. It is skipped when there are none. A `cksum` is 32 bits plus the size, so a
+changed ref is missed about once in four billion changes, until the next change in that store. If either
+call fails, the source counts as unread: nothing from it is used, and the stores kept for it stay for
+the next run, as they do while it is skipped.
 
 Partial reads may insert positive counts, with `complete = false`. They never invent zero days,
 lower earlier counts, or downgrade an unchanged complete count. A same-count completeness upgrade

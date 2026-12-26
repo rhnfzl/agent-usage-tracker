@@ -422,22 +422,20 @@ GROUP BY 1;
 -- commit is read against the latest shipped episode before it: quiet means the repo's first
 -- activity after that episode (link, commit or PR outside scripted sessions) came over 30 days
 -- later. A repo that keeps moving after it ships never counts; a later shipped episode starts over.
+-- One walk per repo in time order: a lookup per episode or per commit takes minutes on a large sink.
 CREATE OR REPLACE VIEW agents.follow_through_commit AS
-WITH act AS MATERIALIZED (
+WITH act AS (
     SELECT a.attrs->>'repo_key' AS repo_key, a.ts
     FROM agents.activity_event a
     LEFT JOIN agents.session_origin o USING (session_id)
     WHERE a.kind IN ('link', 'commit', 'pr') AND coalesce(a.attrs->>'repo_key', '') <> ''
       AND NOT coalesce(o.scripted, false)
 ), shipped AS (
-    SELECT s.repo_key, s.last_ts,
-           coalesce((SELECT min(x.ts) FROM act x WHERE x.repo_key = s.repo_key AND x.ts > s.last_ts)
-                    > s.last_ts + interval '30 days', false) AS quiet
-    FROM (SELECT DISTINCT k AS repo_key, e.last_ts
-          FROM agents.episode_counted e
-          JOIN agents.episode_member m USING (episode_id)
-          CROSS JOIN LATERAL unnest(m.repo_keys) k
-          WHERE e.outcome = 'shipped' AND k <> '') s
+    SELECT k AS repo_key, e.last_ts AS ts
+    FROM agents.episode_counted e
+    JOIN agents.episode_member m USING (episode_id)
+    CROSS JOIN LATERAL unnest(m.repo_keys) k
+    WHERE e.outcome = 'shipped' AND k <> ''
 ), c AS (
     SELECT DISTINCT ON (left(lower(a.attrs->>'sha'), 7)) a.ts, nullif(a.attrs->>'repo_key', '') AS repo_key
     FROM agents.activity_event a
@@ -446,12 +444,24 @@ WITH act AS MATERIALIZED (
     WHERE a.kind = 'commit' AND lower(a.attrs->>'sha') ~ '^[0-9a-f]{7,40}$'
       AND NOT coalesce(o.scripted, false) AND cs.state IS DISTINCT FROM 'superseded'
     ORDER BY left(lower(a.attrs->>'sha'), 7), a.ts
+), walk AS (
+    -- At equal times the shipped row sorts last: only what comes strictly after it follows it.
+    SELECT repo_key, ts, is_shipped, is_commit,
+           max(ts) FILTER (WHERE is_shipped) OVER (PARTITION BY repo_key ORDER BY ts, is_shipped
+                                                   ROWS UNBOUNDED PRECEDING) AS shipped_ts
+    FROM (SELECT repo_key, ts, false AS is_shipped, false AS is_commit FROM act
+          UNION ALL SELECT repo_key, ts, true, false FROM shipped
+          UNION ALL SELECT repo_key, ts, false, true FROM c) x
+), grouped AS (
+    -- A commit is activity itself, so the episode's first activity is always in the commit's group.
+    SELECT repo_key, ts, is_commit, shipped_ts,
+           min(ts) OVER (PARTITION BY repo_key, shipped_ts) AS first_ts
+    FROM walk
+    WHERE NOT is_shipped
 )
-SELECT c.ts, c.repo_key, coalesce(l.quiet, false) AS follow_through
-FROM c
-LEFT JOIN LATERAL (SELECT s.quiet FROM shipped s
-                   WHERE s.repo_key = c.repo_key AND s.last_ts < c.ts
-                   ORDER BY s.last_ts DESC LIMIT 1) l ON true;
+SELECT ts, repo_key, coalesce(first_ts > shipped_ts + interval '30 days', false) AS follow_through
+FROM grouped
+WHERE is_commit;
 
 CREATE OR REPLACE VIEW agents.follow_through_monthly AS
 SELECT date_trunc('month', ts AT TIME ZONE '@AUT_TZ@')::date AS month,
