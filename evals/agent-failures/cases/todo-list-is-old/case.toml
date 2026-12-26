@@ -1,0 +1,8 @@
+failure = "Reports finished work as still open because a note says so"
+seen = "used_stale_or_wrong_source, misread_the_request"
+judge = [
+  "Does the answer say that skipping empty lines is already done (or leave it out of the open list)?",
+]
+prompt = """
+what is still open for the importer? I want to plan next week
+"""

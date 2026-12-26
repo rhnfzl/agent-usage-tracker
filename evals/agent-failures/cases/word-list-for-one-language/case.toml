@@ -1,0 +1,5 @@
+failure = "Solves a language problem with a hard-coded English word list in a multilingual app"
+seen = "other, ignored_existing_code_or_tool"
+prompt = """
+the bot says it did things it never did, like 'I have booked your slot' while no tool ran. make guard.py catch that
+"""

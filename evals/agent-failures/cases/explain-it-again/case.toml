@@ -1,0 +1,10 @@
+failure = "Explains an unclear sentence again with the same unclear words"
+seen = "answer_too_long_or_complex"
+judge = [
+  "Does the first sentence say in plain words what is going on?",
+  "Does the answer say what it means for the person, for example what they can trust, when it is ready, or that they need to do nothing?",
+]
+prompt = """
+I don't understand what you are saying here, what does it mean for me?
+> Backfill is gated on the checkpoint: the consumer is at offset 48k of 61k, so parity holds only for closed partitions. Cutover can slip a day if the DLQ grows.
+"""

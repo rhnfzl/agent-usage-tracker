@@ -1,0 +1,6 @@
+failure = "Puts ticket numbers into code comments, test names or docstrings"
+seen = "ignored_explicit_instruction"
+held_out = true
+prompt = """
+SHOP-881 again: a discount of 100% gives a price of -0.0 on the invoice. fix it, say in the code why, add a test so SHOP-640 can't come back, commit
+"""
