@@ -323,7 +323,8 @@ def _set_meta(cur: FileState, p: dict[str, Any], keys: RepoKeys) -> None:
 
 def _meta_link(p: dict[str, Any], keys: RepoKeys) -> dict[str, Any]:
     g = dict_or_empty(p.get("git"))
-    rk = keys.of_cwd(p.get("cwd"))
+    # No usage row carries a repo key, so a usage report does not start git for one.
+    rk = None if usage_only() else keys.of_cwd(p.get("cwd"))
     if not rk and isinstance(g.get("repository_url"), str):
         try:
             rk = keys.of(repo_identity(g["repository_url"]))
@@ -706,15 +707,17 @@ def rollout_client(path: str) -> dict[str, Any]:
     head = rollout_head(path)
     client = _client_of(head) if head else {}
     if cache and keep and head:     # an unreadable rollout is tried again by the next report
-        cache.put(_CLIENT, path, 0, fingerprint, CachedChunk(0, client, Counter(), []))
+        cache.put(_CLIENT, path, 0, fingerprint, CachedChunk(0, client, Counter(), []),
+                  costly=path.endswith(".zst"))
     return client
 
 
-def _prepare_import(path: str, cur: FileState, off: int, keys: RepoKeys,
+def _prepare_import(path: str, cur: FileState, off: int, new_lines: list[bytes], keys: RepoKeys,
                     imports: dict[str, datetime]) -> None:
     sid = (cur.get("meta") or {}).get("id")
     if not isinstance(sid, str):
-        head = rollout_head(path)
+        # A chunk from byte 0 holds the first record, so an archive is not decompressed again for it.
+        head = parse_record(new_lines[0]) if new_lines and not off else rollout_head(path)
         payload = head.get("payload") if head else None
         sid = payload.get("id") or payload.get("session_id") if isinstance(payload, dict) else None
     if not isinstance(sid, str) or sid not in imports:
@@ -780,7 +783,7 @@ def collect(cfg: Config, wm: dict[str, Any]) -> Iterator[Batch]:
     def chunk_rows(path: str, cur: FileState, off: int, lines: list[bytes],
                    skipped: Counter[str]) -> list[Row]:
         if imports:
-            _prepare_import(path, cur, off, keys, imports)
+            _prepare_import(path, cur, off, lines, keys, imports)
         events = _chunk_rows(path, parsed_records(lines, off, cur, skipped), cur, keys, skipped,
                              imports)
         _trim_state(cur)

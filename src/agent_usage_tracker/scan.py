@@ -20,7 +20,7 @@ from typing import Any, Callable, Iterator, Sequence, TextIO, TypedDict
 
 from . import diagnostics
 from .collectors import REGISTRY, Collect, drain
-from .collectors.usage_cache import usage_reads
+from .collectors.usage_cache import UsageWindow, usage_reads
 from .config import Config
 from .event import (ActivityEvent, Batch, CollectorUnavailable, Row, TimeInterval, UsageEvent,
                     parse_ts, valid_ts)
@@ -338,8 +338,10 @@ def _one_shot_batches(name: str, cfg: Config, wm: dict[str, Any], failed: set[st
 
 def _read_shard(name: str, cfg: Config, index: int, count: int) -> None:
     cfg = replace(cfg, t3_activity_since=None)      # T3 links are added after the cache, not in it
+    never = datetime.max.replace(tzinfo=timezone.utc)       # rows cached already are not decoded
     with open(os.devnull, "w", encoding="utf-8") as quiet, contextlib.redirect_stderr(quiet), \
-            usage_reads(shard=(index, count)):      # the report itself repeats any warning
+            usage_reads(shard=(index, count), window=UsageWindow(never, never)):
+        # The report itself repeats any warning.
         for _rows, advance_watermark in _one_shot_batches(name, cfg, {}, set(), set()):
             advance_watermark()
 
