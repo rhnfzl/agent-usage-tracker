@@ -141,7 +141,7 @@ def test_spawned_workers_are_joined_on_success_and_failure(monkeypatch, fail):
     assert {p.pid for p in multiprocessing.active_children()} <= children
 
 
-@pytest.mark.skipif(os.name == "nt", reason="a worker on Windows does not hold its parent's stdout")
+@pytest.mark.skipif(os.name == "nt", reason="waits for the workers to close an inherited stdout")
 def test_workers_close_their_model_and_end_when_the_run_is_killed(tmp_path):
     script = tmp_path / "script.py"
     script.write_text("""
@@ -154,7 +154,7 @@ class Model:
         self.model_rev = choice.model_rev
 
     def distribution(self, item):
-        print("scoring", flush=True)
+        print(os.getpid(), flush=True)
         time.sleep(1)
         return {c["id"]: 1 / len(item.candidates) for c in item.candidates}
 
@@ -173,7 +173,9 @@ else:                           # so that a failed test leaves nothing behind
     run = subprocess.Popen([sys.executable, str(script)], stdout=subprocess.PIPE, text=True,
                            env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)})
     assert run.stdout is not None
-    assert [run.stdout.readline() for _ in range(2)] == ["scoring\n"] * 2
+    first = scoring = run.stdout.readline()
+    while scoring == first:                     # until the second worker has a model too
+        scoring = run.stdout.readline()
     run.kill()
     rest = run.communicate(timeout=20)[0]       # stdout closes when the last worker has ended
     assert rest.split().count("closed") == 2

@@ -109,7 +109,7 @@ def memory_headroom() -> tuple[int, float]:
 
 
 _STOP: Any = None
-_SCORING = threading.Lock()     # held while this worker has a model to close
+_SCORING = threading.Lock()     # held while this worker must not end: it has a model to close
 
 
 def _initialize(stop: Any) -> None:
@@ -144,12 +144,12 @@ def _member(
             llama_server,
         )
 
-    try:
-        with _SCORING:
+    with _SCORING:      # also around set(): a worker that ends inside it leaves the event locked
+        try:
             return index, score_member(member, requests, deadline, factory, _STOP.is_set)
-    except BaseException:
-        _STOP.set()
-        raise
+        except BaseException:
+            _STOP.set()
+            raise
 
 
 Worker = Callable[

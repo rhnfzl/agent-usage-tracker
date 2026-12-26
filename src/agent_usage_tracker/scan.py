@@ -323,6 +323,10 @@ def _one_shot_batches(name: str, cfg: Config, wm: dict[str, Any], failed: set[st
     """All of a collector's batches for a one-shot command, which calls each batch's advance
     itself: an unavailable source ends that pass, and its name goes into `failed` when the collector
     can emit a kind of row in `keeps`. Otherwise the command is missing nothing."""
+    # Python's own test for a script without a __main__ guard, whose top level a starting read-ahead
+    # worker runs again. End that worker here, or every one of them repeats all the work.
+    if getattr(current_process(), "_inheriting", False):
+        raise RuntimeError('a script that reads usage needs an `if __name__ == "__main__":` guard')
     for batches in drain(REGISTRY[name].collect, cfg, wm, name):
         try:
             yield from batches
@@ -358,10 +362,6 @@ def read_ahead(name: str, cfg: Config) -> None:
             for done in [pool.submit(_read_shard, name, cfg, i, count) for i in range(count)]:
                 done.result()
     except Exception as exc:
-        # Python's own test for a script without a __main__ guard, whose top level a starting worker
-        # runs again: end that worker, or each one repeats all the work of the script.
-        if getattr(current_process(), "_inheriting", False):
-            raise
         print(f"aut: warning: {name}: reading logs in parallel failed ({type(exc).__name__}); "
               "continuing with one process", file=sys.stderr)
 
