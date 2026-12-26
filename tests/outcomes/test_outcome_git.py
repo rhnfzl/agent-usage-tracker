@@ -39,16 +39,37 @@ def test_fetch_failure_and_timeout_are_counted(world):
         assert sum(c.fetched_at > 0 for c in clones) == 1 and og.FETCH_TIMEOUT_S == 30
 
 
-def test_find_clones_dedups_worktrees_and_skips_vendored(world):
+def test_find_clones_dedups_worktrees_and_skips_vendored(world, monkeypatch):
+    walked: list[Path] = []
+    real = os.walk
+
+    def walk(top, **kwargs):                 # rmtree on Windows walks with options
+        for step in real(top, **kwargs):
+            walked.append(Path(step[0]))
+            yield step
+    monkeypatch.setattr(og.os, "walk", walk)
     with tempfile.TemporaryDirectory() as d:
         work, s = world(Path(d))
-        _g(work, "worktree", "add", "-q", str(Path(d) / "projects" / "wt"), "-b", "wt-branch")
+        wt, sub = Path(d) / "projects" / "wt", work / "sub"
+        _g(work, "worktree", "add", "-q", str(wt), "-b", "wt-branch")
+        (wt / "pkg").mkdir()
         nm = Path(d) / "projects" / "node_modules" / "dep"
         nm.mkdir(parents=True)
         _g(nm, "init", "-q")
         clones = oc.find_clones([str(Path(d) / "projects"), str(Path(d) / "nope")],
                                 RepoKeys(SALT))
         assert len(clones) == 1, clones
+        assert wt in walked and wt / "pkg" not in walked, "a linked worktree is not walked"
+        # a submodule's .git is a file too, but it is a repository of its own
+        modules = work / ".git" / "modules"
+        modules.mkdir()
+        _g(work, "init", "-q", "--separate-git-dir", str(modules / "sub"), str(sub))
+        (sub / "pkg").mkdir()
+        assert len(oc.find_clones([str(Path(d) / "projects")], RepoKeys(SALT))) == 2
+        assert sub / "pkg" in walked and wt / "pkg" not in walked
+        monkeypatch.setattr(og, "_common_dir", lambda path: None)    # git failed: walk on
+        oc.find_clones([str(Path(d) / "projects")], RepoKeys(SALT))
+        assert wt / "pkg" in walked
 
 
 def test_local_branch_is_never_the_default():
