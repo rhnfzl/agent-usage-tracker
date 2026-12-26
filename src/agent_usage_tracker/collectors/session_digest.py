@@ -223,7 +223,7 @@ def _codex_record(t: object, p: dict[str, Any], has_um: bool, human: bool, d: Di
 def _digest_codex_log(f: str, title: str, d: Digest) -> None:
     d.titles.append(title)
     with open(f, encoding="utf-8", errors="replace") as fh:     # one bad byte keeps its record
-        recs = codex.parsed_records([line.encode() for line in fh], 0, {}, Counter())
+        recs = list(codex.parsed_records((line.encode() for line in fh), 0, {}, Counter()))
     if not recs:
         return
     meta = recs[0].payload if recs[0].type == "session_meta" else {}
