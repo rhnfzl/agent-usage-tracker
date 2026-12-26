@@ -10,11 +10,13 @@ Locks the rules:
     or under half the best recent run's stores writes nothing and keeps the last good state;
   - `aut scan` runs it at most once per 20 h when enabled, retries a failure after 6 h (a
     source that stays unreadable for two days: once per 20 h), and its failure never fails the scan;
-  - no repo name, SHA or email reaches the output.
+  - no repo name, SHA or email reaches the output;
+  - a local store whose refs did not change is not read again, and the answer is that of a full read.
 """
 
 from __future__ import annotations
 
+import itertools
 import json
 import os
 import shutil
@@ -27,6 +29,7 @@ import pytest
 
 from agent_usage_tracker import cli, git_days, push, scan
 from agent_usage_tracker.config import AutError, Config, load_config
+from agent_usage_tracker.git_day_cache import StoreMemory
 from agent_usage_tracker.state import load_state
 from fake_psycopg import _fake_psycopg
 
@@ -908,3 +911,232 @@ def test_bad_since_or_empty_remote_roots_is_refused(tmp_path, monkeypatch, body,
     monkeypatch.setenv("AUT_CONFIG", str(conf))
     with pytest.raises(AutError, match=msg):
         load_config()
+
+
+# --- local stores that did not change -------------------------------------------------------------
+
+class _Scans:
+    """Scans with last run's stores remembered; each must give the answer of a full scan."""
+
+    def __init__(self, world: Path, monkeypatch) -> None:
+        self.cfg, self.kept, self.calls = _cfg(world), {}, []
+        real = git_days._read_git
+        monkeypatch.setattr(git_days, "_read_git",
+                            lambda path, sub, *a: self.calls.append(sub) or real(path, sub, *a))
+
+    def logs(self) -> int:
+        """How many stores this scan read with git."""
+        full = git_days.scan_all(self.cfg, TZ)
+        self.calls.clear()
+        memory = StoreMemory(lambda identity: "salted " + identity, self.kept)
+        found = git_days.scan_all(self.cfg, TZ, memory=memory)
+        assert not found.commits and (found.stores, found.failed) == (full.stores, full.failed)
+        assert memory.commits == {"salted commit/" + sha: d for sha, d in full.commits.items()}
+        self.kept = memory.kept
+        return self.calls.count("log")
+
+
+@pytest.fixture
+def scans(world, monkeypatch):
+    s = _Scans(world, monkeypatch)
+    assert s.logs() == 2 and s.logs() == 0 and s.calls == []       # unchanged: not one git process
+    return s
+
+
+_serial = itertools.count()
+
+
+def _new(repo: Path, *parent: str) -> str:
+    """A commit of the owner's that no ref names yet."""
+    return _g(repo, "commit-tree", _g(repo, "rev-parse", "HEAD^{tree}"), "-m", str(next(_serial)),
+              *(x for p in parent for x in ("-p", p)), when="2026-11-05T10:00:00+00:00")
+
+
+def test_every_kind_of_ref_change_reads_that_store_again(world, scans):
+    app, out = world / "projects" / "app", world / "outside"
+
+    def linked_ref() -> None:       # refs/worktree/* of a linked worktree lie in its own folder
+        _g(out, "update-ref", "refs/worktree/x", _new(app))
+
+    steps = {
+        "commit": lambda: _g(app, "commit", "-q", "--allow-empty", "-m", "x"),
+        "remote ref": lambda: _g(app, "update-ref", "refs/remotes/origin/a/b", _new(app)),
+        "remote ref gone": lambda: _g(app, "update-ref", "-d", "refs/remotes/origin/a/b"),
+        "tag": lambda: _g(app, "tag", "t", _new(app)),
+        "packed": lambda: _g(app, "pack-refs", "--all"),
+        "packed ref moved": lambda: _g(app, "update-ref", "refs/tags/t", _new(app)),
+        "worktree": lambda: _g(app, "worktree", "add", "-q", "--detach", str(out)),
+        "detached work": lambda: _g(out, "commit", "-q", "--allow-empty", "-m", "y"),
+        "own ref": linked_ref,
+        "HEAD on it": lambda: _g(out, "symbolic-ref", "HEAD", "refs/worktree/x"),
+        "it moves": linked_ref,
+        "worktree gone": lambda: _g(app, "worktree", "remove", "--force", str(out)),
+        "odd ref": lambda: _g(app, "update-ref", "refs/odd/x", _new(app)),
+        "HEAD on odd ref": lambda: _g(app, "symbolic-ref", "HEAD", "refs/odd/x"),
+        "odd ref moves": lambda: _g(app, "update-ref", "refs/odd/x", _new(app)),
+        "reset": lambda: _g(app, "update-ref", "refs/heads/main", "main~3"),
+        "replaced": lambda: _g(app, "replace", "main", _new(app)),
+        "shallow": lambda: (app / ".git" / "shallow").write_text(_g(app, "rev-parse", "main") + "\n"),
+    }
+    for what, step in steps.items():
+        step()
+        assert (scans.logs(), scans.logs()) == (1, 0), what
+
+
+def test_a_ref_rewritten_with_the_same_size_and_time_is_seen(world, scans):
+    ref = world / "projects" / "app" / ".git" / "refs" / "heads" / "main"
+    before = ref.stat()
+    ref.write_text(_new(world / "projects" / "app", "main") + "\n")
+    os.utime(ref, ns=(before.st_atime_ns, before.st_mtime_ns))
+    assert ref.stat().st_size == before.st_size and scans.logs() == 1
+
+
+def test_a_reftable_store_is_remembered_and_read_after_a_change(world, scans):
+    app = world / "projects" / "app"
+    _g(app, "worktree", "remove", "--force", str(world / "projects" / "app-wt"))
+    try:
+        _g(app, "refs", "migrate", "--ref-format=reftable")
+    except subprocess.CalledProcessError:
+        pytest.skip("this git cannot migrate refs")
+    assert (scans.logs(), scans.logs()) == (1, 0)
+    _g(app, "worktree", "add", "-q", "--detach", str(world / "outside"))
+    assert (scans.logs(), scans.logs()) == (1, 0)
+    _g(world / "outside", "commit", "-q", "--allow-empty", "-m", "x")
+    assert (scans.logs(), scans.logs()) == (1, 0)
+
+
+@pytest.mark.parametrize("elsewhere", ["alternates", "include"])
+def test_a_store_that_depends_on_files_outside_it_is_read_every_time(world, scans, elsewhere):
+    app = world / "projects" / "app"
+    if elsewhere == "alternates":
+        (app / ".git" / "objects" / "info" / "alternates").write_text(
+            (world / "projects" / "demo_fn_tool" / ".git" / "objects").as_posix() + "\n")
+    else:
+        _g(app, "config", "include.path", str(world / "more"))
+    assert (scans.logs(), scans.logs()) == (1, 1)
+
+
+@pytest.mark.skipif(not _posix_unreadable_ok(), reason="needs POSIX permissions, not as root")
+@pytest.mark.parametrize("name", ["refs/heads", "refs/heads/main", "packed-refs", "worktrees",
+                                  "worktrees/app-wt/HEAD", "objects/pack"])
+def test_refs_that_cannot_be_read_are_left_to_git(world, scans, name):
+    path = world / "projects" / "app" / ".git" / name
+    if name == "packed-refs":
+        path.write_text("")
+    mode = path.stat().st_mode
+    path.chmod(0)
+    try:
+        for _ in range(2):
+            scans.logs()                                        # as a full scan, without a crash
+            assert "rev-parse" in scans.calls and len(scans.kept) == 1
+    finally:
+        path.chmod(mode)
+    assert scans.logs() == 1 and len(scans.kept) == 2
+
+
+def test_a_failed_read_is_not_remembered_and_a_repaired_store_counts_again(world, scans):
+    app = world / "projects" / "app"
+    sha = _new(app, "main")
+    loose = app / ".git" / "objects" / sha[:2] / sha[2:]
+    ref = app / ".git" / "refs" / "heads" / "late"
+    held = world / "held"
+    shutil.move(loose, held)
+    ref.write_text(sha + "\n")                  # as in a half-finished copy: the ref came first
+    assert (scans.logs(), scans.logs()) == (1, 1)
+    loose.parent.mkdir(exist_ok=True)
+    shutil.move(held, loose)
+    assert (scans.logs(), scans.logs()) == (1, 0)
+
+
+def test_a_warning_from_git_is_not_remembered(world, scans, monkeypatch):
+    real = git_days._read_git
+
+    def warned(path, sub, *args):
+        r = real(path, sub, *args)
+        if sub == "log":
+            r.stderr = "warning: ignoring broken ref"
+        return r
+
+    monkeypatch.setattr(git_days, "_read_git", warned)
+    _g(world / "projects" / "app", "tag", "t")
+    assert (scans.logs(), scans.logs()) == (1, 1)
+
+
+def test_lost_packs_are_noticed_and_a_lost_loose_object_keeps_the_counted_commits(world, scans):
+    """The contract's choice: the refs still name the same commits, all counted when they were read."""
+    app = world / "projects" / "app"
+    sha = _g(app, "rev-parse", "main")
+    (app / ".git" / "objects" / sha[:2] / sha[2:]).unlink()
+    full = git_days.scan_all(scans.cfg, TZ)
+    memory = StoreMemory(lambda identity: "salted " + identity, scans.kept)
+    found = git_days.scan_all(scans.cfg, TZ, memory=memory)
+    assert (full.stores, full.failed) == (2, 1) and (found.stores, found.failed) == (2, 0)
+    tool = world / "projects" / "demo_fn_tool"
+    _g(tool, "gc", "-q")
+    memory = StoreMemory(memory.key, memory.kept)
+    assert git_days.scan_all(scans.cfg, TZ, memory=memory).failed == 0
+    for pack in (tool / ".git" / "objects" / "pack").glob("*.pack"):
+        pack.chmod(0o644)                       # Windows will not delete a read-only file
+        pack.unlink()
+    memory = StoreMemory(memory.key, memory.kept)
+    assert git_days.scan_all(scans.cfg, TZ, memory=memory).failed == 1
+
+
+def test_moved_deleted_and_damaged_clones_match_a_full_scan(world, scans):
+    projects = world / "projects"
+    (projects / "app" / "sub" / ".git").mkdir(parents=True)     # git looks further up: the same store
+    assert scans.logs() == 0
+    (projects / "app" / "sub" / ".git" / "HEAD").write_text("junk")
+    assert scans.logs() == 0
+    shutil.move(projects / "demo_fn_tool", projects / "other")  # the name no longer matches the rule
+    assert (scans.logs(), scans.logs()) == (1, 0)
+    (projects / "app-wt" / ".git").write_text("gitdir: " + str(world / "nowhere"))
+    assert scans.logs() == 0
+    outside = world / "outside"
+    _repo(outside, [(ME, "2026-11-05T10:00:00+00:00")])
+    _g(outside, "worktree", "add", "-q", "--detach", str(projects / "linked"))
+    assert (scans.logs(), scans.logs()) == (1, 0)
+    shutil.rmtree(outside / ".git" / "worktrees")               # its only way in is gone
+    assert scans.logs() == 0
+    shutil.rmtree(projects / "other")
+    assert scans.logs() == 0 and len(scans.kept) == 1
+
+
+def _run(cfg: Config, monkeypatch, *, days: int = 0, **kw) -> dict:
+    with _fake_psycopg(_stored_rows(monkeypatch, {})):
+        return git_days.run(cfg, **{"dry_run": False, "now": NOW + timedelta(days=days), "tz": TZ, **kw})
+
+
+def test_the_next_run_starts_no_git_and_stores_nothing_raw(world, monkeypatch):
+    cfg, path = _cfg(world), world / "git-days-sources.json"
+    first = _run(cfg, monkeypatch)
+    text = path.read_text()
+    assert len(json.loads(text)["stores"]) == 2
+    sha = _g(world / "projects" / "app", "rev-parse", "HEAD")
+    for raw in (ME, SHARED, "app", "demo", "projects", sha):
+        assert raw not in text
+    calls: list = []
+    real = git_days._read_git
+    monkeypatch.setattr(git_days, "_read_git", lambda *a: calls.append(a[1]) or real(*a))
+    assert _run(cfg, monkeypatch) == first and calls == []
+    # the commit of 11-06 was too late for the first run and must not be lost to the second
+    later = _run(cfg, monkeypatch, days=1)
+    assert later["days"][date(2026, 11, 6)] == 1 and not later["partial"] and calls == []
+    before = path.read_bytes()
+    assert _run(cfg, monkeypatch, dry_run=True)["days"] == first["days"] and calls == []
+    _g(world / "projects" / "app", "commit", "-q", "--allow-empty", "-m", "x",
+       when="2026-11-05T10:00:00+00:00")
+    assert _run(cfg, monkeypatch, dry_run=True)["days"][date(2026, 11, 5)] == 1
+    assert path.read_bytes() == before
+    calls.clear()
+    _run(cfg, monkeypatch, allow_lower=True)
+    assert calls.count("log") == 2                      # a deliberate reset reads everything
+
+
+def test_a_local_commit_kept_from_last_time_and_read_remotely_counts_once(world, monkeypatch):
+    cfg = _cfg(world, git_days_remotes=(("office", ("~/projects",)),))
+    sha = _g(world / "projects" / "app", "rev-list", "--max-parents=0", "HEAD")
+    monkeypatch.setattr(git_days, "_scan_remote", lambda i, h, r, c, t, f: (
+        setattr(f, "stores", 1), f.commits.update({sha: date(2026, 11, 2)})))
+    first = _run(cfg, monkeypatch)
+    assert first["days"] == EXPECTED and _run(cfg, monkeypatch) == first

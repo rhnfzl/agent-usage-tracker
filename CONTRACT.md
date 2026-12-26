@@ -673,6 +673,17 @@ source's last complete date range. Successful reads accumulate without counting 
 The cache uses the repository salt and binds the author policy, exclusions, start date and time zone.
 Restore the cache and salt together. Policy changes require a deliberate full-source reset.
 
+The cache also keeps the commits of each local object store under a salted digest of its path and
+its refs: every file under `refs`, packed refs or reftable, each worktree's `HEAD` and own refs, the
+shallow list, grafts, the config, and the names of its packs. While the digest stays the same, a run
+takes the kept commits and starts no git for that store. It counts as read, also for `complete` and
+`last_ok`. Git reads the store as before when any of these files cannot be read, when the store has
+alternates, an included config or refs kept elsewhere, or when its last read failed or gave a warning.
+Unchanged refs name the same commits, so losing objects cannot make kept counts wrong. A lost or added
+pack makes git read the store again, and a failed read then makes the run partial. A lost loose object,
+or damage inside a pack, is not noticed until a ref or a pack changes. `--allow-lower` ignores the kept
+stores and reads everything. Remote sources are always read in full.
+
 Partial reads may insert positive counts, with `complete = false`. They never invent zero days,
 lower earlier counts, or downgrade an unchanged complete count. A same-count completeness upgrade
 gets a new row. Zero days require complete coverage from every configured source.

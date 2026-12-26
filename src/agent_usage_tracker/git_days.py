@@ -151,7 +151,7 @@ def _read_store(dirpath: str, cfg: Config, tz: tzinfo, found: Found, seen: set[s
     else:
         commits: dict[str, date] = {}
         _take(log.stdout, repo_name(common), cfg, tz, commits)
-        # git skips a ref whose commit is missing with only a warning: do not remember that answer
+        # a git that only warned (a ref it could not follow) may have read less: do not remember it
         whole = physical == guess and not wt.stderr and not log.stderr
         memory.take(store if whole else None,
                     {memory.key("commit/" + sha): day.isoformat() for sha, day in commits.items()})
