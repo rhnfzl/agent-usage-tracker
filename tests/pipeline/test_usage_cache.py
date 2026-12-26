@@ -249,6 +249,22 @@ def test_many_missing_chunks_are_read_by_several_processes(tmp_path, monkeypatch
     assert len(read_here) == 1          # the other processes read the rest
 
 
+def test_the_other_processes_do_not_decode_what_is_cached(tmp_path, monkeypatch):
+    """Each of them reads its share of all history, but only to parse what the cache is missing."""
+    cfg = replace(write_summary_logs(tmp_path), agents=("claude_code",))
+    more_claude_logs(tmp_path, 4)
+    settle(tmp_path)
+    report_and_export(cfg)
+    new = claude_log(tmp_path, "new", ("new", "2026-06-15T10:00:00Z"))
+    os.utime(new, (time.time() - 3600,) * 2)                # the others keep their time and their chunk
+    expected = uncached(cfg, monkeypatch)
+    decoded = count_decodes(monkeypatch)
+    scan._read_shard("claude_code", cfg, 0, 1)
+    assert decoded == []
+    no_log_reads(monkeypatch)                               # it did parse and keep the new log
+    assert report_and_export(cfg) == expected
+
+
 def test_a_failed_read_ahead_leaves_the_report_complete(tmp_path, monkeypatch, capsys):
     cfg = replace(write_summary_logs(tmp_path), agents=("claude_code",))
     more_claude_logs(tmp_path, 3)
@@ -350,11 +366,31 @@ def test_a_report_decodes_only_the_chunks_near_its_window(tmp_path, monkeypatch)
 def test_a_time_without_a_zone_is_judged_in_the_zone_of_the_reader(tmp_path, monkeypatch, zone):
     cfg = replace(write_summary_logs(tmp_path), agents=("claude_code",))
     claude_log(tmp_path, "naive", ("naive-1", "2026-06-15T00:30:00"), ("naive-2", "2026-06-15T23:30:00"))
-    claude_log(tmp_path, "edge", ("edge", "0001-01-01T00:00:00Z"), ("end", "9999-12-31T23:59:59Z"))
+    claude_log(tmp_path, "far", ("far", "2026-01-01T00:30:00"))      # the source's first event
+    claude_log(tmp_path, "edge", ("end", "9999-12-31T23:59:59Z"))
     settle(tmp_path)
     report_and_export(cfg)                                  # stored by a reader in another zone
     cfg = replace(cfg, ledger_timezone=zone)
     assert report_and_export(cfg) == uncached(cfg, monkeypatch)
+
+
+def test_a_time_with_no_moment_in_utc_is_kept(tmp_path, monkeypatch):
+    cfg = replace(write_summary_logs(tmp_path), agents=("claude_code",))
+    claude_log(tmp_path, "edge", ("edge", "0001-01-01T00:00:00+05:00"))
+    settle(tmp_path)
+
+    def export():
+        out = io.StringIO()
+        scan.run_export(cfg, cfg.agents, out)
+        return out.getvalue()
+
+    monkeypatch.setenv("AUT_USAGE_CACHE", "off")
+    expected = export()
+    monkeypatch.delenv("AUT_USAGE_CACHE")
+    assert "0001-01-01T00:00:00+05:00" in expected
+    assert export() == expected
+    no_log_reads(monkeypatch)
+    assert export() == expected
 
 
 @pytest.mark.parametrize("hours", [-47, -1, 1, 47])
@@ -445,7 +481,9 @@ def test_an_export_after_a_summary_starts_no_processes(tmp_path, monkeypatch):
         _write_jsonl(tmp_path / f".codex/sessions/2026/03/01/rollout-{i}.jsonl", _rollout(f"s-{i}"))
     settle(tmp_path)
     expected = uncached(cfg, monkeypatch)
-    summary.build_summary(cfg, since=SINCE, until=UNTIL)
+    with monkeypatch.context() as only_summary:
+        only_summary.setattr(codex, "rollout_client", lambda path: pytest.fail("T3 links were made"))
+        summary.build_summary(cfg, since=SINCE, until=UNTIL)
     monkeypatch.setattr(usage_cache, "READ_AHEAD_AFTER", 1)
     monkeypatch.setattr(scan, "read_ahead", lambda *args: pytest.fail("processes were started"))
     no_log_reads(monkeypatch)
@@ -461,3 +499,15 @@ def test_a_chunk_holds_the_same_first_record_as_the_file(tmp_path, first):
     path.write_bytes(first + b"\n" + b'{"type": "event_msg"}\n')
     lines, _off = _util.read_new_lines(str(path), 0)
     assert codex.parse_record(lines[0]) == codex.rollout_head(str(path))
+
+
+def test_a_later_chunk_does_not_pass_its_first_line_off_as_the_file_s(tmp_path):
+    path = tmp_path / "rollout-later.jsonl"
+    _write_jsonl(path, [{"type": "session_meta", "payload": {"session_id": "s"}},
+                        {"type": "event_msg", "payload": {"type": "other"}}])
+    off = len(path.read_bytes().splitlines(keepends=True)[0])
+    lines, _off = _util.read_new_lines(str(path), off)
+    bound = datetime(2026, 6, 15, tzinfo=timezone.utc)
+    cur = {}
+    codex._prepare_import(str(path), cur, off, lines, None, {"s": bound})
+    assert cur["import_checked"] == bound.isoformat()
