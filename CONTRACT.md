@@ -677,8 +677,9 @@ The cache also keeps the commits of each local object store under a salted diges
 its refs: every file under `refs`, packed refs or reftable, each worktree's `HEAD` and own refs, the
 shallow list, grafts, the config, and the names of its packs. While the digest stays the same, a run
 takes the kept commits and starts no git for that store. It counts as read, also for `complete` and
-`last_ok`. Git reads the store as before when any of these files cannot be read, when the store has
-alternates, an included config or refs kept elsewhere, or when its last read failed or gave a warning.
+`last_ok`. Git reads the store as before when any of these files cannot be read or is not a regular
+file, when the store has alternates, an included config or refs kept elsewhere, or when its last read
+failed, gave a warning, or ended with a different digest than it began with.
 Unchanged refs name the same commits, so losing objects cannot make kept counts wrong. A lost or added
 pack makes git read the store again, and a failed read then makes the run partial. A lost loose object,
 or damage inside a pack, is not noticed until a ref or a pack changes. `--allow-lower` ignores the kept

@@ -119,7 +119,7 @@ def _read_store(dirpath: str, cfg: Config, tz: tzinfo, found: Found, seen: set[s
     memory, guess = found.memory, common_dir(dirpath)
     if guess in seen:
         return
-    store = _store_id(memory, guess)    # before git reads: a ref that moves meanwhile is read next time
+    store = _store_id(memory, guess)
     if memory and guess and store in memory.known:
         seen.add(guess)
         found.stores += 1
@@ -151,8 +151,10 @@ def _read_store(dirpath: str, cfg: Config, tz: tzinfo, found: Found, seen: set[s
     else:
         commits: dict[str, date] = {}
         _take(log.stdout, repo_name(common), cfg, tz, commits)
-        # a git that only warned (a ref it could not follow) may have read less: do not remember it
-        whole = physical == guess and not wt.stderr and not log.stderr
+        # A git that only warned (a ref it could not follow) may have read less, and so may one whose
+        # refs moved while it read, even if they move back later: do not remember either.
+        whole = physical == guess and not wt.stderr and not log.stderr \
+            and store == _store_id(memory, guess)
         memory.take(store if whole else None,
                     {memory.key("commit/" + sha): day.isoformat() for sha, day in commits.items()})
 

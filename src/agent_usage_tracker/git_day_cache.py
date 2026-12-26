@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 from typing import Callable, Literal, NotRequired, TypedDict, cast
 
 Status = Literal['complete', 'partial', 'failed', 'deferred']
@@ -46,6 +47,13 @@ class Snapshot:
 _REFS_ELSEWHERE = re.compile(rb'\[include|refstorage[^\n]*:', re.IGNORECASE)
 
 
+def _content(path: str) -> bytes:
+    """A regular file's bytes. Anything else is left to git: opening a FIFO would wait forever."""
+    if not stat.S_ISREG(os.stat(path).st_mode):
+        raise OSError('not a regular file')
+    return Path(path).read_bytes()
+
+
 def common_dir(dirpath: str) -> str | None:
     """The physical git common dir of dirpath/.git, read from its files. None: only git can tell."""
     path = os.path.join(dirpath, '.git')
@@ -61,7 +69,7 @@ def common_dir(dirpath: str) -> str | None:
         link = os.path.join(path, 'commondir')
         if os.path.exists(link):
             common = os.path.realpath(os.path.join(
-                path, os.fsdecode(Path(link).read_bytes().rstrip(b'\r\n'))))
+                path, os.fsdecode(_content(link).rstrip(b'\r\n'))))
             return common if os.path.dirname(path) == os.path.join(common, 'worktrees') else None
         return path
     except (OSError, ValueError):
@@ -82,7 +90,7 @@ def store_state(common: str) -> str | None:
 
     def file(name: str) -> bytes:
         try:
-            content = Path(common, name).read_bytes()
+            content = _content(os.path.join(common, name))
         except FileNotFoundError:
             return b''
         add(name, content)
@@ -104,7 +112,8 @@ def store_state(common: str) -> str | None:
         add('packs', '\0'.join(sorted(os.listdir(os.path.join(common, 'objects', 'pack')))).encode(
             'utf-8', 'surrogatepass'))
         heads = os.path.join(common, 'worktrees')
-        linked = [f'worktrees/{n}/' for n in sorted(os.listdir(heads))] if os.path.lexists(heads) else []
+        linked = [f'worktrees/{n}/' for n in sorted(e.name for e in os.scandir(heads) if e.is_dir())] \
+            if os.path.lexists(heads) else []
         for prefix in linked:
             for name in ('HEAD', 'gitdir', 'config.worktree'):
                 file(prefix + name)

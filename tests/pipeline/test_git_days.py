@@ -22,6 +22,7 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
@@ -29,8 +30,8 @@ import pytest
 
 from agent_usage_tracker import cli, git_days, push, scan
 from agent_usage_tracker.config import AutError, Config, load_config
-from agent_usage_tracker.git_day_cache import StoreMemory
-from agent_usage_tracker.state import load_state
+from agent_usage_tracker.git_day_cache import StoreMemory, common_dir, store_state
+from agent_usage_tracker.state import load_state, save_state
 from fake_psycopg import _fake_psycopg
 
 TZ = timezone(timedelta(hours=1))           # a fixed zone: Windows CI has no tz database
@@ -978,6 +979,8 @@ def test_every_kind_of_ref_change_reads_that_store_again(world, scans):
         "replaced": lambda: _g(app, "replace", "main", _new(app)),
         "shallow": lambda: (app / ".git" / "shallow").write_bytes(
             _g(app, "rev-parse", "main").encode() + b"\n"),
+        "config": lambda: _g(app, "config", "some.key", "x"),
+        "worktree config": lambda: (app / ".git" / "config.worktree").write_bytes(b"[some]\n\tkey = y\n"),
     }
     for what, step in steps.items():
         step()
@@ -990,6 +993,69 @@ def test_a_ref_rewritten_with_the_same_size_and_time_is_seen(world, scans):
     ref.write_bytes(_new(world / "projects" / "app", "main").encode() + b"\n")
     os.utime(ref, ns=(before.st_atime_ns, before.st_mtime_ns))
     assert ref.stat().st_size == before.st_size and scans.logs() == 1
+
+
+@pytest.mark.parametrize("moves", ["back, and undone later", "forward after the log"])
+def test_a_store_whose_refs_move_while_git_reads_is_read_again(world, scans, monkeypatch, moves):
+    app = world / "projects" / "app"
+    tip = _new(app, "main")
+    _g(app, "update-ref", "refs/heads/main", tip)
+    memory = StoreMemory(lambda identity: "salted " + identity, scans.kept)
+    real = git_days._read_git
+
+    def moving(path, sub, *args):
+        if sub == "worktree" and moves.startswith("back"):
+            _g(app, "update-ref", "refs/heads/main", "main~1")
+        r = real(path, sub, *args)
+        if sub == "log" and moves.startswith("forward"):
+            _g(app, "update-ref", "refs/heads/main", _new(app, "main"))
+        return r
+
+    with monkeypatch.context() as m:
+        m.setattr(git_days, "_read_git", moving)
+        git_days.scan_all(scans.cfg, TZ, memory=memory)
+    assert ("salted commit/" + tip in memory.commits) is moves.startswith("forward")
+    if moves.startswith("back"):
+        _g(app, "update-ref", "refs/heads/main", tip)
+    scans.kept = memory.kept
+    assert (scans.logs(), scans.logs()) == (1, 0)       # each equal to a full scan
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs FIFOs")
+@pytest.mark.parametrize("name", ["refs/heads/pipe", "packed-refs", "info/grafts", "commondir"])
+def test_a_fifo_in_a_store_is_left_to_git_and_never_opened(world, name):
+    app = world / "projects" / "app"
+    (app / ".git" / "info").mkdir(exist_ok=True)
+    os.mkfifo(app / ".git" / name)
+    got: list = []
+    # in a thread, because opening the FIFO would block this test for ever
+    reader = threading.Thread(daemon=True, target=lambda: got.append(
+        common_dir(str(app)) if name == "commondir" else store_state(str(app / ".git"))))
+    reader.start()
+    reader.join(20)
+    assert got == [None]
+
+
+def test_grafts_and_refs_kept_elsewhere_are_not_missed(world, scans):
+    app = world / "projects" / "app"
+    (app / ".git" / "info").mkdir(exist_ok=True)
+    (app / ".git" / "info" / "grafts").write_bytes(_g(app, "rev-parse", "main").encode() + b"\n")
+    assert scans.logs() == 1                            # the graft hides all older commits
+    (app / ".git" / "info" / "grafts").unlink()
+    scans.logs()
+    assert scans.logs() == 0 and store_state(str(app / ".git"))
+    _g(app, "config", "extensions.refStorage", "files:///elsewhere")
+    assert store_state(str(app / ".git")) is None
+
+
+def test_a_stray_file_among_the_worktrees_does_not_stop_the_remembering(world, scans):
+    (world / "projects" / "app" / ".git" / "worktrees" / ".DS_Store").write_bytes(b"x")
+    assert scans.logs() == 0
+
+
+def test_a_new_store_version_drops_what_was_kept(world, scans, monkeypatch):
+    monkeypatch.setattr(git_days, "_STORE_VERSION", git_days._STORE_VERSION + 1)
+    assert (scans.logs(), scans.logs()) == (2, 0)
 
 
 def test_a_reftable_store_is_remembered_and_read_after_a_change(world, scans):
@@ -1154,6 +1220,14 @@ def test_the_next_run_starts_no_git_and_stores_nothing_raw(world, monkeypatch):
     calls.clear()
     _run(cfg, monkeypatch, allow_lower=True)
     assert calls.count("log") == 2                      # a deliberate reset reads everything
+
+
+def test_a_refused_dry_run_still_shows_the_days_it_found(world, monkeypatch):
+    state = load_state()
+    git_days.collector_wm(state, git_days.NAME)["stores"] = [100]
+    save_state(state, [git_days.NAME])
+    report = _run(_cfg(world), monkeypatch, dry_run=True)
+    assert report["refused"] and report["days"] == EXPECTED
 
 
 def test_a_local_commit_kept_from_last_time_and_read_remotely_counts_once(world, monkeypatch):
