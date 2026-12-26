@@ -255,6 +255,57 @@ def test_resolve_shas_never_downloads_what_a_partial_clone_lacks(world):
         assert held is not None and set(held) == {s["A"]}, held
 
 
+def _lookups(monkeypatch, *, listing_fails: bool = False) -> list[str]:
+    """Every sha that resolve_shas looks up from here on."""
+    asked: list[str] = []
+    real = og.run_git
+
+    def spy(path, *args, inp=None, **kw):
+        if "--batch-check" in args:
+            asked.extend(inp.splitlines())
+        if "--batch-all-objects" in args and listing_fails:
+            return None
+        return real(path, *args, inp=inp, **kw)
+    monkeypatch.setattr(og, "run_git", spy)
+    return asked
+
+
+def test_resolve_shas_looks_up_only_what_the_clone_can_hold(monkeypatch, world):
+    """Each clone was asked about every sha of every repo, and a miss is the slow case."""
+    with tempfile.TemporaryDirectory() as d:
+        work, s = world(Path(d))
+        clone = oc.Clone(str(work), None, None, None)
+        absent = [f"{i:040x}" for i in range(1000)]
+        asked = _lookups(monkeypatch)
+        held = og.resolve_shas(clone, [*absent, s["A"][:7]])
+        assert held is not None and held[s["A"][:7]].full == s["A"] and len(held) == 1, held
+        assert asked == [s["A"][:7] + "^{commit}"]
+        asked.clear()
+        assert og.resolve_shas(clone, absent) == {} and asked == []
+        empty = Path(d) / "empty"
+        empty.mkdir()
+        _g(empty, "init", "-q")
+        assert og.resolve_shas(oc.Clone(str(empty), None, None, None), [s["A"]]) == {}
+
+
+def test_resolve_shas_looks_up_every_sha_when_the_listing_fails(monkeypatch, world):
+    with tempfile.TemporaryDirectory() as d:
+        work, s = world(Path(d))
+        asked = _lookups(monkeypatch, listing_fails=True)
+        held = og.resolve_shas(oc.Clone(str(work), None, None, None), ["0" * 40, s["A"]])
+        assert held is not None and set(held) == {s["A"]} and len(asked) == 2, (held, asked)
+
+
+def test_resolve_shas_finds_a_commit_held_by_an_alternate(world):
+    with tempfile.TemporaryDirectory() as d:
+        work, s = world(Path(d))
+        shared = Path(d) / "shared"
+        _g(Path(d), "clone", "-q", "-s", str(work), str(shared))
+        assert not [f for f in (shared / ".git" / "objects").rglob("*") if len(f.name) == 38]
+        held = og.resolve_shas(oc.Clone(str(shared), None, None, None), [s["A"]])
+        assert held is not None and set(held) == {s["A"]}, held
+
+
 def test_patch_id_failure_is_not_an_empty_answer(world):
     with tempfile.TemporaryDirectory() as d:
         work, s = world(Path(d))
