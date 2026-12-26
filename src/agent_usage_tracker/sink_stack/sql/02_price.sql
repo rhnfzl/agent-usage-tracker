@@ -39,13 +39,17 @@ SELECT u.event_id, u.ts, u.machine, u.agent, u.model,
        CASE WHEN v.usable_counts AND totals.coverage_tokens = c.priced_tokens
             THEN coalesce(c.known_cost, 0) END AS estimated_api_cost_usd
 FROM agents.usage_event_dedup u
-LEFT JOIN LATERAL (
-    SELECT p.*
-    FROM agents.model_price p
-    WHERE p.model_key IN (lower(u.model), agents.price_model_key(u.model))
-    ORDER BY (p.model_key = lower(u.model)) DESC
-    LIMIT 1
-) p ON true
+LEFT JOIN (   -- one lookup per distinct model, not per event
+    SELECT m.model, r.*
+    FROM (SELECT DISTINCT model FROM agents.usage_event) m
+    CROSS JOIN LATERAL (
+        SELECT mp.*
+        FROM agents.model_price mp
+        WHERE mp.model_key IN (lower(m.model), agents.price_model_key(m.model))
+        ORDER BY (mp.model_key = lower(m.model)) DESC
+        LIMIT 1
+    ) r
+) p ON p.model = u.model
 CROSS JOIN LATERAL (
     SELECT least(u.input_tokens, u.output_tokens, u.cache_read_tokens, u.cache_write_tokens,
                  u.total_tokens) >= 0 AS usable_counts
