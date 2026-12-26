@@ -1192,3 +1192,71 @@ def test_episode_watermark_waits_for_each_source_scan_finished_before_the_rebuil
                          (machine, rebuild_machine))
             conn.execute("DELETE FROM agents.event_session WHERE machine = %s", (machine,))
             conn.commit()
+
+
+# The split as it was: five rows per usage row, then one group per day and token type.
+SPLIT_PER_ROW = """
+SELECT time_bucket('1 day', ts, current_setting('TimeZone')) AS time, t.kind AS metric,
+       sum(t.val) AS tokens
+FROM agents.usage_event e
+CROSS JOIN LATERAL (VALUES
+  ('input', e.input_tokens),
+  ('output_excl_reasoning', e.output_tokens - coalesce(e.reasoning_tokens, 0)),
+  ('cache_read', e.cache_read_tokens), ('cache_write', e.cache_write_tokens),
+  ('reasoning', coalesce(e.reasoning_tokens, 0))) AS t(kind, val)
+WHERE machine = 'day-panels'
+GROUP BY 1, t.kind ORDER BY time ASC, metric ASC"""
+
+
+def test_day_panels_keep_their_numbers_and_split_days_instead_of_rows(dsn):
+    dashboard = json.loads((SINK_STACK / "grafana/dashboards/agents-usage.json").read_text())
+    panels = {p["id"]: p["targets"][0]["rawSql"] for p in dashboard["panels"]
+              if p["id"] in (6, 9, 10, 11, 12)}
+    for panel_id, sql in panels.items():
+        sql = sql.replace("$__timeFilter(ts)", "ts BETWEEN '2026-10-01Z' AND '2026-11-30Z'")
+        for field, values in (("machine", "'day-panels'"), ("agent", "'claude_code','codex'"),
+                              ("model", "'m','unknown'")):
+            sql = sql.replace("${" + field + ":sqlstring}", values)
+        panels[panel_id] = sql
+    split = panels[11]
+
+    with connect(dsn) as conn:
+        # Every 30 minutes across the days the clocks go back in Amsterdam and the Azores.
+        # The first days have no reasoning count at all, which must still show as 0.
+        conn.execute("""
+            INSERT INTO agents.usage_event (event_id, ts, machine, agent, kind, model, input_tokens,
+                output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, total_tokens)
+            SELECT 'day-panels-' || i, '2026-10-22Z'::timestamptz + i * interval '30 minutes',
+                   'day-panels', CASE WHEN i % 3 = 0 THEN 'codex' ELSE 'claude_code' END,
+                   CASE WHEN i % 7 = 0 THEN 'human' ELSE 'agent' END,
+                   CASE WHEN i % 5 > 0 THEN 'm' END,
+                   i, 2 * i, 3 * i, 4 * i, CASE WHEN i % 3 = 0 AND i > 200 THEN i END, 10 * i
+            FROM generate_series(1, 600) i""")
+        for zone in ("Europe/Amsterdam", "America/Sao_Paulo", "Asia/Kolkata", "UTC"):
+            conn.execute("SELECT set_config('TimeZone', %s, true)", (zone,))
+            for sql in panels.values():
+                old = SPLIT_PER_ROW if sql is split else sql.replace(
+                    "date_trunc('day', ts)", "time_bucket('1 day', ts, current_setting('TimeZone'))")
+                result, expected = conn.execute(sql), conn.execute(old)
+                assert [c.name for c in result.description] == [c.name for c in expected.description]
+                rows = result.fetchall()
+                assert rows == expected.fetchall()
+                assert rows
+
+        # The Azores repeat the hour after midnight. time_bucket put its first pass in the day before.
+        conn.execute("SET LOCAL TimeZone = 'Atlantic/Azores'")
+        days = [(time.date(), tokens) for time, metric, tokens in conn.execute(split)
+                if metric == "input"]
+        assert days == conn.execute(
+            "SELECT ts::date, sum(input_tokens) FROM agents.usage_event "
+            "WHERE machine = 'day-panels' GROUP BY 1 ORDER BY 1").fetchall()
+
+        plan = conn.execute("EXPLAIN (ANALYZE, FORMAT JSON) " + split).fetchone()[0][0]["Plan"]
+        conn.rollback()  # leave no rows for other tests
+
+    def nodes(node):
+        yield node
+        for child in node.get("Plans", []):
+            yield from nodes(child)
+
+    assert [n["Actual Loops"] for n in nodes(plan) if n["Node Type"] == "Values Scan"] == [len(days)]
