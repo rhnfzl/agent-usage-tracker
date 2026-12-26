@@ -33,7 +33,7 @@ Invalid non-null payloads still produce `parser_loss`. Missing-only input remain
 Pending delivery is reported separately. An existing SQLite WAL makes the queue probe unknown,
 because opening it could create sidecar files.
 
-Watermark reads stop at 64 MiB. Other report JSON reads stop at 8 MiB or a smaller purpose-specific limit.
+Watermark reads stop at 256 MiB. Other report JSON reads stop at 8 MiB or a smaller purpose-specific limit.
 A read limit is distinct from invalid state.
 Metadata traversal stops after 4,096 entries in total or eight directory levels.
 Roots share that entry budget equally, so one large tree cannot consume another root's quota.
