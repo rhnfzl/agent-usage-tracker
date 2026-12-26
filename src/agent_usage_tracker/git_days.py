@@ -267,7 +267,7 @@ list() {
     l=
     for f in objects/pack/*; do l="$l ${f##*/}"; done
     printf '\005%s\n' "$l"
-    for w in "$c" "$c"/worktrees/*; do
+    for w in "$c" "$c"/worktrees/* "$c"/worktrees/.[!.]* "$c"/worktrees/..?*; do
       [ -d "$w" ] || continue
       for f in HEAD gitdir config config.worktree packed-refs shallow info/grafts refs reftable; do
         [ -e "$w/$f" ] || [ -L "$w/$f" ] || continue
@@ -322,7 +322,8 @@ exit 0
 def read_script(gits: Iterable[str], known: Iterable[str]) -> str:
     """POSIX sh for the second call: reads the stores behind these .git paths, but not the `known`
     ones, which a stale .git can lead to. \\1<common dir> starts a store's log lines, \\2 marks a
-    store git could not read, \\4 a warning from git. A stale .git that holds no repository is
+    store git could not read (after an empty \\1 when git could not even name it, so that the store
+    before it stays whole), \\4 a warning from git. A stale .git that holds no repository is
     skipped, as locally. Capture rev-parse errors in memory so read-only scans need no writable remote
     scratch space. After a \\6 line it lists the checksums again: refs may have moved meanwhile."""
     rev = _sh(_read_argv(_DIR, "rev-parse", "--path-format=absolute", "--git-common-dir"))
@@ -339,11 +340,11 @@ gits | while IFS= read -r g; do
   d=${{g%/.git}}
   if ! c=$({rev} 2>&1); then
     case $c in *"not a git repository"*|*"invalid gitfile format"*) ;; \
-*) printf '\\002\\n' ;; esac
+*) printf '\\001\\n\\002\\n' ;; esac
     continue
   fi
-  case $c in /*) ;; *) printf '\\002\\n'; continue ;; esac
-  [ -d "$c" ] || {{ printf '\\002\\n'; continue; }}
+  case $c in /*) ;; *) printf '\\001\\n\\002\\n'; continue ;; esac
+  [ -d "$c" ] || {{ printf '\\001\\n\\002\\n'; continue; }}
   case $seen in *"$nl$c$nl"*) continue ;; esac
   seen="$seen$c$nl"
   printf '\\001%s\\n' "$c"

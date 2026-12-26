@@ -26,6 +26,7 @@ import sys
 import threading
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -942,7 +943,7 @@ class _Scans:
     def _read(self, script: str, answer: list[str] | None) -> list[str] | None:
         if answer is not None and "\ngits()" in script:
             self.calls += ["rev-parse"] + [
-                "log" for line in answer[:answer.index("\x06")] if line.startswith("\x01")]
+                "log" for line in answer[:answer.index("\x06")] if line.startswith("\x01/")]
         return answer
 
     def scan(self) -> tuple[git_days.Found, dict[str, date]]:
@@ -1113,6 +1114,17 @@ def test_grafts_and_refs_kept_elsewhere_are_not_missed(world, scans):
 def test_a_stray_file_among_the_worktrees_does_not_stop_the_remembering(world, scans):
     (world / "projects" / "app" / ".git" / "worktrees" / ".DS_Store").write_bytes(b"x")
     assert scans.logs() == 0
+
+
+@pytest.mark.parametrize("name", [".wt", "..wt"])
+def test_a_worktree_whose_name_starts_with_a_dot_is_noticed(world, scans, name):
+    """Older gits name one after its folder, dot included."""
+    linked = world / "projects" / "app" / ".git" / "worktrees"
+    (linked / "app-wt").rename(linked / name)
+    (world / "projects" / "app-wt" / ".git").write_bytes(f"gitdir: {(linked / name).as_posix()}\n".encode())
+    assert (scans.logs(), scans.logs()) == (1, 0)
+    (linked / name / "HEAD").write_bytes(_new(world / "projects" / "app").encode() + b"\n")
+    assert (scans.logs(), scans.logs()) == (1, 0)
 
 
 def test_a_new_store_version_drops_what_was_kept(world, scans, monkeypatch):
@@ -1328,11 +1340,12 @@ def test_odd_remote_paths_are_sent_back_exactly(world, remote_scans):
 def test_a_lost_second_call_counts_nothing_and_forgets_nothing(
         world, remote_scans, monkeypatch, answer):
     _g(world / "projects" / "app", "tag", "t", _new(world / "projects" / "app"))
-    kept, real, hosts = remote_scans.kept, subprocess.run, []
+    kept, real, hosts, clock = remote_scans.kept, subprocess.run, [], [1000.0]
 
     def drop(argv, **kw):
         r = real(argv, **kw)
         if b"\ngits()" not in kw["input"]:
+            clock[0] += 300             # what the first call took
             return r
         hosts.append(kw["timeout"])
         if answer == "silence":
@@ -1341,11 +1354,35 @@ def test_a_lost_second_call_counts_nothing_and_forgets_nothing(
 
     with monkeypatch.context() as m:
         m.setattr(git_days.subprocess, "run", drop)
+        m.setattr(git_days, "time", SimpleNamespace(monotonic=lambda: clock[0]))
         found, commits = remote_scans.scan()
     assert (found.stores, found.failed, found.commits, commits) == (0, 1, {}, {})
-    assert remote_scans.kept == kept and len(hosts) == 1
-    assert hosts[0] < git_days.REMOTE_TIMEOUT_S             # both calls share one limit
+    assert remote_scans.kept == kept
+    assert hosts == [git_days.REMOTE_TIMEOUT_S - 300]       # both calls share one limit
     assert (remote_scans.logs(), remote_scans.logs()) == (1, 0)
+
+
+def test_a_remote_git_that_dies_without_a_word_is_not_remembered(world, remote_scans, git_shim):
+    killed = world / "killed"
+    git_shim(f'case " $* " in *"/app"*" log "*) [ ! -e "{killed}" ] || '
+             '{ "$real" "$@" | head -n 1; exit 137; } ;; esac')
+    _g(world / "projects" / "app", "tag", "t", _new(world / "projects" / "app"))
+    killed.touch()
+    assert remote_scans.logs() == 1 and len(remote_scans.kept) == 1
+    killed.unlink()
+    assert (remote_scans.logs(), remote_scans.logs()) == (1, 0)
+
+
+def test_a_broken_remote_clone_does_not_make_git_read_its_neighbour_again(world, remote_scans):
+    clones = [world / "projects" / name for name in ("app", "demo_fn_tool")]
+    for broken, other in (clones, clones[::-1]):        # find lists them in any order
+        config = broken / ".git" / "config"
+        good = config.read_bytes()
+        config.write_bytes(b"[broken\n")
+        _g(other, "tag", "t")
+        assert (remote_scans.logs(), remote_scans.logs()) == (1, 0)
+        config.write_bytes(good)
+        assert remote_scans.logs() == 1
 
 
 @pytest.mark.parametrize("tool", ["cksum", "grep", "find"])
