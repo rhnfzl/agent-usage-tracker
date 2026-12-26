@@ -52,7 +52,7 @@ def _fake_psycopg(log, fail_on=None):
             log.append("commit")
 
     fake = types.ModuleType("psycopg")
-    fake.connect = lambda dsn, connect_timeout: _Conn()
+    fake.connect = lambda dsn, **kwargs: _Conn()
     with pytest.MonkeyPatch.context() as m:
         m.setitem(sys.modules, "psycopg", fake)
         yield

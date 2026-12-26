@@ -58,7 +58,11 @@ def connect(dsn: str, timeout: int = 15) -> Any:
         raise AutError("this needs the Postgres driver, which is not usable here: install "
                        f"agent-usage-tracker[postgres] ({exc})") from None
     _warn_if_plaintext(dsn)
-    return psycopg.connect(dsn, connect_timeout=timeout)
+    # connect_timeout ends with the login; without these a dead link is noticed after about 2 hours.
+    # Keywords win over the DSN, so a DSN that names any keepalives setting keeps its own.
+    alive: dict[str, Any] = {} if "keepalives" in dsn else {
+        "keepalives_idle": 30, "keepalives_interval": 10, "keepalives_count": 3}
+    return psycopg.connect(dsn, connect_timeout=timeout, **alive)
 
 
 def write_many(dsn: str, sql: str, rows: list[tuple[Any, ...]], timeout: int = 15) -> None:

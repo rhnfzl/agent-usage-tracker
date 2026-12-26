@@ -169,6 +169,7 @@ def tunnel(scheduled):
 import os, signal, socket, subprocess, sys, time
 from pathlib import Path
 home = Path.home()
+(home / "ssh-argv").write_text("\\n".join(sys.argv[1:]))
 if "-f" in sys.argv:
     subprocess.Popen([sys.executable, __file__, "--serve"],
                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -225,6 +226,13 @@ def test_owned_tunnel_closes_on_exit_or_signal(tunnel, interrupt):
         if process.poll() is None:
             process.kill()
             process.wait(timeout=3)
+
+
+def test_owned_tunnel_ends_itself_when_the_link_goes_silent(tunnel):
+    home, conf, env, port = tunnel
+    assert run_wrapper(env).returncode == 0
+    options = (home / "ssh-argv").read_text().split("\n")[:-1]      # the host comes last
+    assert "ServerAliveInterval=15" in options and "ServerAliveCountMax=4" in options
 
 
 def test_reused_listener_stays_open_after_scan(tunnel):

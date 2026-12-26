@@ -209,7 +209,7 @@ def test_send_scan_rows_transport(monkeypatch) -> None:
             executed.append("commit")
 
     fake = types.ModuleType("psycopg")
-    fake.connect = lambda dsn, connect_timeout: _Conn()
+    fake.connect = lambda dsn, **kwargs: _Conn()
     monkeypatch.setitem(sys.modules, "psycopg", fake)
     err = io.StringIO()
     with contextlib.redirect_stderr(err):
