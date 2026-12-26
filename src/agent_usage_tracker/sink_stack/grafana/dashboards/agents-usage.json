@@ -374,7 +374,7 @@
             "uid": "agents-timescaledb"
           },
           "format": "table",
-          "rawSql": "SELECT count(DISTINCT time_bucket('1 day', ts, current_setting('TimeZone'))) AS v FROM agents.usage_event WHERE $__timeFilter(ts) AND machine = ANY(ARRAY[${machine:sqlstring}]::text[])\nAND agent = ANY(ARRAY[${agent:sqlstring}]::text[])\nAND coalesce(model,'unknown') = ANY(ARRAY[${model:sqlstring}]::text[]);",
+          "rawSql": "SELECT count(DISTINCT date_trunc('day', ts)) AS v FROM agents.usage_event WHERE $__timeFilter(ts) AND machine = ANY(ARRAY[${machine:sqlstring}]::text[])\nAND agent = ANY(ARRAY[${agent:sqlstring}]::text[])\nAND coalesce(model,'unknown') = ANY(ARRAY[${model:sqlstring}]::text[]);",
           "editorMode": "code"
         }
       ],
@@ -500,7 +500,7 @@
             "uid": "agents-timescaledb"
           },
           "format": "time_series",
-          "rawSql": "SELECT time_bucket('1 day', ts, current_setting('TimeZone')) AS time, agent AS metric, sum(total_tokens) AS tokens\nFROM agents.usage_event WHERE $__timeFilter(ts) AND machine = ANY(ARRAY[${machine:sqlstring}]::text[])\nAND agent = ANY(ARRAY[${agent:sqlstring}]::text[])\nAND coalesce(model,'unknown') = ANY(ARRAY[${model:sqlstring}]::text[])\nGROUP BY 1, agent ORDER BY time ASC, metric ASC;",
+          "rawSql": "SELECT date_trunc('day', ts) AS time, agent AS metric, sum(total_tokens) AS tokens\nFROM agents.usage_event WHERE $__timeFilter(ts) AND machine = ANY(ARRAY[${machine:sqlstring}]::text[])\nAND agent = ANY(ARRAY[${agent:sqlstring}]::text[])\nAND coalesce(model,'unknown') = ANY(ARRAY[${model:sqlstring}]::text[])\nGROUP BY 1, agent ORDER BY time ASC, metric ASC;",
           "editorMode": "code"
         }
       ],
@@ -544,7 +544,7 @@
             "uid": "agents-timescaledb"
           },
           "format": "time_series",
-          "rawSql": "SELECT time_bucket('1 day', ts, current_setting('TimeZone')) AS time, coalesce(model,'unknown') AS metric, sum(total_tokens) AS tokens\nFROM agents.usage_event WHERE $__timeFilter(ts) AND machine = ANY(ARRAY[${machine:sqlstring}]::text[])\nAND agent = ANY(ARRAY[${agent:sqlstring}]::text[])\nAND coalesce(model,'unknown') = ANY(ARRAY[${model:sqlstring}]::text[])\nGROUP BY 1, coalesce(model,'unknown') ORDER BY time ASC, metric ASC;",
+          "rawSql": "SELECT date_trunc('day', ts) AS time, coalesce(model,'unknown') AS metric, sum(total_tokens) AS tokens\nFROM agents.usage_event WHERE $__timeFilter(ts) AND machine = ANY(ARRAY[${machine:sqlstring}]::text[])\nAND agent = ANY(ARRAY[${agent:sqlstring}]::text[])\nAND coalesce(model,'unknown') = ANY(ARRAY[${model:sqlstring}]::text[])\nGROUP BY 1, coalesce(model,'unknown') ORDER BY time ASC, metric ASC;",
           "editorMode": "code"
         }
       ],
@@ -588,7 +588,7 @@
             "uid": "agents-timescaledb"
           },
           "format": "time_series",
-          "rawSql": "SELECT time_bucket('1 day', ts, current_setting('TimeZone')) AS time, t.kind AS metric, sum(t.val) AS tokens\nFROM agents.usage_event e\nCROSS JOIN LATERAL (VALUES\n  ('input', e.input_tokens), ('output_excl_reasoning', e.output_tokens - coalesce(e.reasoning_tokens, 0)),\n  ('cache_read', e.cache_read_tokens), ('cache_write', e.cache_write_tokens),\n  ('reasoning', coalesce(e.reasoning_tokens, 0))) AS t(kind, val)\nWHERE $__timeFilter(ts) AND machine = ANY(ARRAY[${machine:sqlstring}]::text[])\nAND agent = ANY(ARRAY[${agent:sqlstring}]::text[])\nAND coalesce(model,'unknown') = ANY(ARRAY[${model:sqlstring}]::text[])\nGROUP BY 1, t.kind ORDER BY time ASC, metric ASC;",
+          "rawSql": "SELECT d.time, t.kind AS metric, t.val AS tokens\nFROM (SELECT date_trunc('day', ts) AS time, sum(input_tokens) AS input, sum(output_tokens) AS output,\n  sum(cache_read_tokens) AS cache_read, sum(cache_write_tokens) AS cache_write,\n  sum(coalesce(reasoning_tokens, 0)) AS reasoning\nFROM agents.usage_event WHERE $__timeFilter(ts) AND machine = ANY(ARRAY[${machine:sqlstring}]::text[])\nAND agent = ANY(ARRAY[${agent:sqlstring}]::text[])\nAND coalesce(model,'unknown') = ANY(ARRAY[${model:sqlstring}]::text[])\nGROUP BY 1) d\nCROSS JOIN LATERAL (VALUES\n  ('input', d.input), ('output_excl_reasoning', d.output - d.reasoning),\n  ('cache_read', d.cache_read), ('cache_write', d.cache_write),\n  ('reasoning', d.reasoning)) AS t(kind, val)\nORDER BY time ASC, metric ASC;",
           "editorMode": "code"
         }
       ],
@@ -633,7 +633,7 @@
             "uid": "agents-timescaledb"
           },
           "format": "time_series",
-          "rawSql": "SELECT time_bucket('1 day', ts, current_setting('TimeZone')) AS time, agent AS metric, count(*) AS turns\nFROM agents.usage_event WHERE $__timeFilter(ts) AND kind = 'agent' AND machine = ANY(ARRAY[${machine:sqlstring}]::text[])\nAND agent = ANY(ARRAY[${agent:sqlstring}]::text[])\nAND coalesce(model,'unknown') = ANY(ARRAY[${model:sqlstring}]::text[])\nGROUP BY 1, agent ORDER BY time ASC, metric ASC;",
+          "rawSql": "SELECT date_trunc('day', ts) AS time, agent AS metric, count(*) AS turns\nFROM agents.usage_event WHERE $__timeFilter(ts) AND kind = 'agent' AND machine = ANY(ARRAY[${machine:sqlstring}]::text[])\nAND agent = ANY(ARRAY[${agent:sqlstring}]::text[])\nAND coalesce(model,'unknown') = ANY(ARRAY[${model:sqlstring}]::text[])\nGROUP BY 1, agent ORDER BY time ASC, metric ASC;",
           "editorMode": "code"
         }
       ],
