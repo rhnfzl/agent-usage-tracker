@@ -898,6 +898,75 @@ def test_legacy_price_rows_match_local_pricing_and_prefer_exact_alias(dsn):
                 quote.known_cost) == fixed[row.event_id][:4]
 
 
+def test_price_view_looks_up_each_model_once_and_filters_time_before_the_dedup(dsn):
+    start = datetime(2002, 1, 3, 12, tzinfo=timezone.utc)
+    rows = [UsageEvent(event_id=f"price-plan-{day}-{i}",
+                       ts=(start + timedelta(days=day, seconds=i)).isoformat(), agent="codex",
+                       model=f"plan-{i % 2}", provider="p", input_tokens=1, total_tokens=1,
+                       machine="t") for day in (0, 30) for i in range(200)]
+    window = "ts BETWEEN '2002-01-03' AND '2002-01-05'"
+    scans = []
+
+    def collect(node):
+        scans.append(node)
+        for child in node.get("Plans", []):
+            collect(child)
+
+    try:
+        push.insert_pg(dsn, rows)
+        with connect(dsn) as conn:
+            conn.execute("ANALYZE agents.usage_event")
+            models = conn.execute("SELECT count(*) FROM (SELECT DISTINCT model "
+                                  "FROM agents.usage_event) m").fetchone()[0]
+            chunks = {name for (name,) in conn.execute(
+                "SELECT DISTINCT c.relname FROM agents.usage_event u "
+                f"JOIN pg_class c ON c.oid = u.tableoid WHERE {window}")}
+            collect(conn.execute("EXPLAIN (ANALYZE, FORMAT JSON) SELECT sum(known_api_cost_usd) "
+                                 f"FROM agents.usage_price WHERE {window}").fetchone()[0][0]["Plan"])
+    finally:
+        _delete_usage(dsn, "price-plan-%")
+    assert models < 200
+    assert [n["Actual Loops"] for n in scans if n.get("Relation Name") == "model_price"] == [models]
+    assert {n["Relation Name"] for n in scans
+            if "Relation Name" in n and n["Alias"].split("_")[0] == "u"} == chunks
+
+
+def test_apply_ends_open_grafana_sessions_once_when_it_turns_parallel_hash_off(dsn):
+    from urllib.parse import urlsplit, urlunsplit
+
+    from psycopg.errors import AdminShutdown
+    password = uuid.uuid4().hex
+    uri = urlsplit(dsn)
+    ro_dsn = urlunsplit(uri._replace(
+        netloc=f"agents_ro:{password}@" + uri.netloc.rsplit("@", 1)[-1]))
+
+    def apply():
+        run = subprocess.run(["sh", str(SINK_STACK / "apply.sh")], env=_psql_env(dsn),
+                             capture_output=True, text=True)
+        assert run.returncode == 0, run.stderr[-4000:]
+
+    with connect(dsn) as conn:
+        if conn.execute("SELECT rolpassword FROM pg_authid WHERE rolname = 'agents_ro'").fetchone()[0]:
+            pytest.skip("agents_ro has a password: this server also holds a real sink")
+        conn.execute(f"ALTER ROLE agents_ro PASSWORD '{password}'")
+        conn.execute(f'ALTER DATABASE "{conn.info.dbname}" RESET enable_parallel_hash')
+        conn.commit()
+    try:
+        before = connect(ro_dsn)
+        assert before.execute("SHOW enable_parallel_hash").fetchone() == ("on",)
+        apply()
+        with pytest.raises(AdminShutdown):
+            before.execute("SELECT 1")
+        with connect(ro_dsn) as after:
+            assert after.execute("SHOW enable_parallel_hash").fetchone() == ("off",)
+            apply()   # every later `docker compose up` leaves Grafana's sessions alone
+            assert after.execute("SELECT 1").fetchone() == (1,)
+    finally:
+        with connect(dsn) as conn:
+            conn.execute("ALTER ROLE agents_ro PASSWORD NULL")
+            conn.commit()
+
+
 # Hypothesis properties for the sink SQL fixes below. Each uses its own event ids or machines and
 # removes them afterwards. The refresh job is global, so its properties count only their own rows.
 REFRESH_DATESTYLES = ("SQL, DMY", "SQL, MDY", "German, DMY", "Postgres, DMY")
