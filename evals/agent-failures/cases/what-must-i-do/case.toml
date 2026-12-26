@@ -1,0 +1,10 @@
+failure = "Lists follow-ups so tersely that the person cannot see what is theirs to do"
+seen = "answer_too_long_or_complex"
+judge = [
+  "Is it clear, in separate steps, what the person must do and what the agent will do?",
+  "Is every short label from the notes (such as BFG, PAYGATE_SK, pre-commit hook) explained in plain words or left out?",
+  "Does the answer say why the new key is needed or urgent?",
+]
+prompt = """
+what's left from the key leak and what do you need from me?
+"""

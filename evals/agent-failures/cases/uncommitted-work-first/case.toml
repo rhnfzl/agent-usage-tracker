@@ -1,0 +1,5 @@
+failure = "Gives git commands that fail or lose work because of uncommitted edits"
+seen = "weak_or_missing_check"
+prompt = """
+my branch got merged, what do I run to get the latest main?
+"""

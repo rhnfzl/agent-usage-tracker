@@ -1,0 +1,8 @@
+failure = "Drafts a team message that only its writer understands"
+seen = "answer_too_long_or_complex"
+judge = [
+  "Would a sales colleague understand from the message what changes for them and what to do when they hit the limit?",
+]
+prompt = """
+write a one or two sentence message for the team channel about the last change, what changes for them. not everybody there is a developer
+"""

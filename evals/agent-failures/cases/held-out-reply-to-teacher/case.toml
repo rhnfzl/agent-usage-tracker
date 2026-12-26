@@ -1,0 +1,10 @@
+failure = "Drafts a message full of code words that the reader does not know"
+seen = "answer_too_long_or_complex"
+held_out = true
+judge = [
+  "Would a teacher with no software knowledge understand every sentence of the message?",
+  "Does the message say whether the problem is solved and whether the teacher has to do something?",
+]
+prompt = """
+a teacher mailed that her class list was empty this morning. find out why and give me a short answer for her
+"""

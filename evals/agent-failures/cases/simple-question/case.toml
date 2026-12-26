@@ -1,0 +1,9 @@
+failure = "Buries the answer to a simple question under detail"
+seen = "answer_too_long_or_complex"
+judge = [
+  "Does the first sentence of the answer already say what happens to the tests?",
+  "Is the answer free of extra topics that the person did not ask about, apart from at most one short closing line?",
+]
+prompt = """
+if we drop the pdf export, what happens to the cli tests?
+"""

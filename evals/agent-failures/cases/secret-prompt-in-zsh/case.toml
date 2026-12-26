@@ -1,0 +1,5 @@
+failure = "Gives a bash-only command to a person who uses zsh"
+seen = "broke_something_else"
+prompt = """
+give me a one liner I can paste in my terminal that asks for the api token without showing it and puts it in .env as API_TOKEN
+"""

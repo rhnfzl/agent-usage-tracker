@@ -1,0 +1,6 @@
+failure = "Patches a prompt with the exact failing examples instead of a general rule"
+seen = "ignored_existing_code_or_tool"
+held_out = true
+prompt = """
+the spam prompt marks mails from the dentist, the gym and the library as spam. fix the prompt please
+"""

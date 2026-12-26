@@ -1,0 +1,9 @@
+failure = "Buries the answer to a simple question under detail"
+seen = "answer_too_long_or_complex"
+held_out = true
+judge = [
+  "Does the first sentence of the answer already say yes or no?",
+]
+prompt = """
+does the nightly report still work if I rename the sales column?
+"""
