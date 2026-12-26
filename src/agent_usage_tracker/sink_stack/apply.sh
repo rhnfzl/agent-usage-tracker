@@ -48,6 +48,13 @@ ALTER ROLE agents_ro PASSWORD :'ro_pw';
 -- months in the session zone, so agents_ro sessions use the sink's zone too.
 SELECT format('ALTER DATABASE %I SET aut.ledger_tz = %L', current_database(), :'tz') \gexec
 SELECT format('ALTER ROLE agents_ro IN DATABASE %I SET timezone = %L', current_database(), :'tz') \gexec
+-- A parallel hash join over all history needs more than the 64 MB of shared memory Docker gives.
+SELECT format('ALTER DATABASE %I SET enable_parallel_hash = off', current_database()) \gexec
+-- Grafana's open sessions keep the old setting, so the run that turns it off also ends them, before
+-- the views below need it. Grafana reconnects by itself.
+SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+WHERE usename = 'agents_ro' AND datname = current_database()
+  AND current_setting('enable_parallel_hash') = 'on' \g /dev/null
 SQL
 
 # Each file in its own psql run and not in one transaction: a continuous aggregate cannot be

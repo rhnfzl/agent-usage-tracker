@@ -7,6 +7,7 @@ import os
 import shutil
 import sqlite3
 import subprocess
+import sys
 import time
 from contextlib import closing
 from dataclasses import asdict, replace
@@ -279,6 +280,55 @@ def test_a_failed_read_ahead_leaves_the_report_complete(tmp_path, monkeypatch, c
     monkeypatch.setattr(scan, "ProcessPoolExecutor", no_processes)
     assert report_and_export(cfg) == expected
     assert "reading logs in parallel failed (OSError)" in capsys.readouterr().err
+
+
+def run_script(tmp_path, body, **kwargs):
+    """A script that reads ahead with two workers. Each worker runs the script's top level again."""
+    script = tmp_path / "script.py"
+    script.write_text("import os, time\nfrom agent_usage_tracker import scan\n"
+                      "os.cpu_count = lambda: 2\n" + body, encoding="utf-8")
+    return subprocess.Popen([sys.executable, str(script)], stdout=subprocess.PIPE, text=True, **kwargs)
+
+
+def test_a_script_without_a_main_guard_does_not_run_again_in_every_worker(tmp_path, monkeypatch):
+    """Python stops such a worker with an error. Hiding that error let every worker do all the work."""
+    cfg = replace(write_summary_logs(tmp_path), agents=("claude_code",))
+    more_claude_logs(tmp_path, 3)
+    settle(tmp_path)
+    monkeypatch.setenv("AUT_USAGE_CACHE", "off")
+    written = scan.run_export(cfg, cfg.agents, io.StringIO())[0]
+    done = run_script(tmp_path, f"""
+import io
+from pathlib import Path
+from agent_usage_tracker.collectors import usage_cache
+from agent_usage_tracker.config import Config
+usage_cache.READ_AHEAD_AFTER = 3        # so a worker finds fewer missing chunks than that
+cfg = Config(home=Path({str(tmp_path)!r}), webhook_url=None, webhook_secret=None, pg_dsn=None,
+             agents=("claude_code",), machine="m")
+print("report", scan.run_export(cfg, cfg.agents, io.StringIO())[0], flush=True)
+""", stderr=subprocess.PIPE, env={**os.environ, "CLAUDE_CONFIG_DIR": str(tmp_path / ".claude"),
+                                  "AUT_USAGE_CACHE": str(tmp_path / "usage.sqlite3")})
+    out, err = done.communicate(timeout=60)
+    assert out.split() == ["report", str(written)], err
+    assert "needs an `if __name__" in err and "continuing with one process" in err
+
+
+@pytest.mark.skipif(os.name == "nt", reason="waits for the workers to close an inherited stdout")
+def test_read_ahead_workers_yield_the_cpu_and_end_with_a_killed_report(tmp_path):
+    report = run_script(tmp_path, """
+def busy(*args):
+    print("worker", os.nice(0), flush=True)
+    time.sleep(40)
+    os._exit(1)                 # so that a failed test leaves nothing behind
+scan._read_shard = busy
+if __name__ == "__main__":
+    scan.read_ahead("claude_code", None)
+""")
+    assert report.stdout is not None
+    started = [report.stdout.readline().split() for _ in range(2)]
+    report.kill()
+    assert started == [["worker", str(min(os.nice(0) + 10, 19))]] * 2
+    report.communicate(timeout=20)      # stdout closes when the last worker has ended
 
 
 @needs_zstd

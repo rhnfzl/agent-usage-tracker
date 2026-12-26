@@ -4,6 +4,9 @@ from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import multiprocessing
+import os
+import subprocess
+import sys
 import time
 
 import pytest
@@ -136,6 +139,46 @@ def test_spawned_workers_are_joined_on_success_and_failure(monkeypatch, fail):
     else:
         assert set(parallel.score_parallel(*args, worker=spawned_scores)) == {"one", "two"}
     assert {p.pid for p in multiprocessing.active_children()} <= children
+
+
+@pytest.mark.skipif(os.name == "nt", reason="waits for the workers to close an inherited stdout")
+def test_workers_close_their_model_and_end_when_the_run_is_killed(tmp_path):
+    script = tmp_path / "script.py"
+    script.write_text("""
+import os, threading, time
+from agent_usage_tracker.label import local, local_parallel as parallel
+from test_label_local import recipe, request
+
+class Model:
+    def __init__(self, choice):
+        self.model_rev = choice.model_rev
+
+    def distribution(self, item):
+        print(os.getpid(), flush=True)
+        time.sleep(1)
+        return {c["id"]: 1 / len(item.candidates) for c in item.candidates}
+
+    def close(self):
+        print("closed", flush=True)
+
+local.memory_guard = lambda: None
+parallel.make_backend = lambda task, choice, *rest: Model(choice)
+parallel.memory_headroom = lambda: (64 * 2**30, 64 * 2**30)
+if __name__ == "__main__":
+    parallel.score_parallel([request(str(i)) for i in range(200)], recipe(), "model", "server",
+                            parallel.Profile(200, 2, (1.0, 1.0, 1.0)), time.monotonic() + 40)
+else:                           # so that a failed test leaves nothing behind
+    threading.Timer(50, os._exit, (1,)).start()
+""", encoding="utf-8")
+    run = subprocess.Popen([sys.executable, str(script)], stdout=subprocess.PIPE, text=True,
+                           env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)})
+    assert run.stdout is not None
+    first = scoring = run.stdout.readline()
+    while scoring == first:                     # until the second worker has a model too
+        scoring = run.stdout.readline()
+    run.kill()
+    rest = run.communicate(timeout=20)[0]       # stdout closes when the last worker has ended
+    assert rest.split().count("closed") == 2
 
 
 def test_completion_order_cannot_reorder_stack_coefficients(monkeypatch):

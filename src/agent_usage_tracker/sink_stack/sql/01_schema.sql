@@ -153,9 +153,13 @@ CALL refresh_continuous_aggregate('agents.usage_daily', NULL, NULL);
 -- cannot read a view); the refresh job (refresh.sql) deletes Claude Code's re-logged copies from
 -- the table, so it and usage_daily count them once after the next run. Idempotent: CREATE OR REPLACE.
 CREATE OR REPLACE VIEW agents.usage_event_dedup AS
-SELECT DISTINCT ON (event_id) *
-FROM agents.usage_event
-ORDER BY event_id, total_tokens DESC, ts DESC;
+SELECT u.*
+FROM agents.usage_event u
+WHERE NOT EXISTS (
+    SELECT 1 FROM agents.usage_event better
+    WHERE better.event_id = u.event_id
+      AND (better.total_tokens, better.ts) > (u.total_tokens, u.ts)
+);
 
 -- Re-grant Grafana read: the DO-block recreate above uses DROP ... CASCADE, which removes the
 -- agents_ro grant. The grants file is normally applied right after this file; this block
