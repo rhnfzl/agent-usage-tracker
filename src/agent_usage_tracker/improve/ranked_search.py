@@ -20,6 +20,8 @@ DEFAULT_SEARCH_MODE: SearchMode = "auto"
 
 MAX_EVENTS = 50_000
 MAX_BYTES = 64 * 1024 * 1024
+TOO_LARGE = ("evidence: ranked scope exceeds 50,000 events or 64 MiB; narrow "
+             "the filters or use exact search")
 _ORDER = "ORDER BY instr(lower(body), lower(?)) > 0 DESC, bm25(events), rowid"
 
 
@@ -51,11 +53,16 @@ class _Index:
         self.scope = scope
         self.semantic: SemanticIndex | None = None
         self.semantic_failure: str | None = None
+        self.word_failure: str | None = None
         self.files: dict[Path, _FileStamp | None] = {}
         self.db = sqlite3.connect(":memory:", check_same_thread=False)
         self.close = finalize(self, self.db.close)
         try:
             self.count = self._load(candidates(self._observe))
+        except WordSearchUnavailable as exc:
+            # Keep the refusal with its file stamps, so the next query does not repeat the work.
+            self.word_failure = str(exc)
+            self.close()
         except BaseException:
             self.close()
             raise
@@ -75,7 +82,9 @@ class _Index:
         db = self.db
         db.execute("PRAGMA temp_store = MEMORY")
         try:
-            db.execute("CREATE VIRTUAL TABLE events USING fts5(body, hit UNINDEXED)")
+            db.execute("CREATE TABLE candidates (id INTEGER PRIMARY KEY, body, hit)")
+            db.execute("CREATE VIRTUAL TABLE events USING fts5("
+                       "body, hit UNINDEXED, content=candidates, content_rowid=id)")
         except sqlite3.OperationalError as exc:
             if "no such module: fts5" not in str(exc):
                 raise
@@ -88,9 +97,10 @@ class _Index:
                 count += 1
                 size += len(body.encode("utf-8")) + len(hit.encode("utf-8"))
                 if count > MAX_EVENTS or size > MAX_BYTES:
-                    raise WordSearchUnavailable("evidence: ranked scope exceeds 50,000 events or 64 MiB; narrow "
-                                   "the filters or use exact search")
-                db.execute("INSERT INTO events VALUES (?, ?)", (body, hit))
+                    raise WordSearchUnavailable(TOO_LARGE)
+                db.execute("INSERT INTO candidates (body, hit) VALUES (?, ?)", (body, hit))
+            # Index only now: a scope over the limit would throw the index away.
+            db.execute("INSERT INTO events (events) VALUES ('rebuild')")
         return count
 
     def page(self, expression: str, query: str, offset: int,
@@ -192,6 +202,8 @@ class RankedSearch:
                 self._index = None
             if self._index is None:
                 self._index = _Index(scope, candidates)
+            if self._index.word_failure:
+                raise WordSearchUnavailable(self._index.word_failure)
             if embedder is not None:
                 if self._index.semantic_failure:
                     raise SemanticUnavailable(self._index.semantic_failure)
