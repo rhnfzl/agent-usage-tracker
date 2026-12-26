@@ -41,8 +41,8 @@ from typing import Any, Literal, NamedTuple, NotRequired, TypedDict
 from .collectors import claude_code
 from .config import AutError, Config
 from .outcome_git import (DAY, DECIDE_S, WORKERS, Clone, CloneRead, GitFailed, ResolvedCommit,
-                          fetch_clones, find_clones, gh_merged, read_clone, resolve_shas, run_git,
-                          survival)
+                          SilentHosts, ask_all, fetch_clones, find_clones, gh_merged, read_clone,
+                          resolve_shas, run_git, survival)
 from .push import job_heartbeat
 from .repo_keys import RepoKeys, refuse_new_salt
 from .sink import connect, write_many
@@ -257,6 +257,23 @@ def _ask_gh(job: _GhJob, now_ts: float, cache: dict[str, Any]) -> _JobResult:
     return _JobResult(state, None, False, {"gh_lookups": looked, "gh_failed": 0})
 
 
+def _ask_gh_all(jobs: list[_GhJob], now_ts: float, cache: dict[str, Any]) -> list[_JobResult]:
+    """_ask_gh for each job. When GitHub never answers, the lookups left count as failed."""
+    def where(job: _GhJob) -> tuple[str | None, str]:      # a cached answer needs no host
+        return None if cache.get(f"gh:{job.full}") is True else "github.com", job.github_slug
+
+    def ask(job: _GhJob) -> tuple[bool | None, _JobResult]:
+        try:
+            result = _ask_gh(job, now_ts, cache)
+        except TimeoutError:
+            return None, _JobResult("undecided", None, True, {"gh_lookups": 1, "gh_failed": 1})
+        return not result.counts["gh_failed"], result
+
+    got = ask_all(jobs, where, ask, SilentHosts())
+    return [got.get(i) or _JobResult("undecided", None, True, {"gh_lookups": 0, "gh_failed": 1})
+            for i in range(len(jobs))]
+
+
 def _measure(job: _SurvivalJob, cache: dict[str, Any]) -> _JobResult:
     """Measure a merged commit's survival."""
     c, target, merge_t = job
@@ -299,9 +316,9 @@ def evaluate(rows: list[dict[str, Any]], clones: list[Clone], now_ts: float, cac
         elif job:
             survival_outs.append(o)
             survival_jobs.append(job)
+    for o, result in zip(gh_outs, _ask_gh_all(gh_jobs, now_ts, cache)):
+        _apply(o, result, stats)
     with ThreadPoolExecutor(WORKERS) as pool:     # outcomes and tallies change on this thread only
-        for o, result in zip(gh_outs, pool.map(lambda j: _ask_gh(j, now_ts, cache), gh_jobs)):
-            _apply(o, result, stats)
         for o, result in zip(survival_outs, pool.map(lambda j: _measure(j, cache), survival_jobs)):
             _apply(o, result, stats)
     # a NULL-key row resolved to a clone can repeat a keyed row of the same commit: keep the keyed
