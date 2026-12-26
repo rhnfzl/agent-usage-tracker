@@ -137,27 +137,57 @@ def _linked_worktree(path: str) -> bool:
     return os.path.basename(os.path.dirname(gitdir)) == "worktrees"
 
 
+def _repos_under(base: str, pool: ThreadPoolExecutor) -> list[tuple[str, str | None]]:
+    """(folder, _common_dir) of each .git under base, in os.walk's order. Each level is read in
+    threads: opening a folder and starting git are mostly waiting."""
+    def look(path: str) -> tuple[str | None, list[str]]:
+        # os.walk for one folder only, so an unreadable or vanished one is treated as it does
+        _, dirs, files = next(os.walk(path), (path, [], []))
+        common = _common_dir(path) if ".git" in dirs or ".git" in files else ""
+        if path[len(base):].count(os.sep) >= _MAX_DEPTH or (common and _linked_worktree(path)):
+            return common, []    # a linked worktree is the same repository: do not walk its checkout
+        subdirs = [os.path.join(path, n) for n in dirs if n not in _SKIP_DIRS]
+        return common, [d for d in subdirs if not os.path.islink(d)]
+
+    looked: dict[str, tuple[str | None, list[str]]] = {}
+    level = [base]
+    while level:
+        # git calls side by side can pass a time limit that one alone meets: a failed one gets a
+        # turn to itself, before the walk goes below it
+        found = [look(p) if f[0] is None else f for p, f in zip(level, list(pool.map(look, level)))]
+        looked.update(zip(level, found))
+        level = [d for _, subdirs in found for d in subdirs]
+    out, stack = [], [base]
+    while stack:
+        path = stack.pop()
+        common, subdirs = looked[path]
+        if common != "":
+            out.append((path, common))
+        stack.extend(reversed(subdirs))
+    return out
+
+
 def find_clones(roots: list[str], keys: RepoKeys) -> list[Clone]:
     """One Clone per repository (worktrees of one repo share a git common dir). A repository git
     could not identify is an unreadable Clone: dropping it would make its commits look gone."""
+    def read(repo: tuple[str, str | None]) -> Clone:
+        path, common = repo
+        if common is None:
+            return Clone(path, None, None, None, readable=False)
+        return _clone_at(path, common, keys)
+
     seen: set[str] = set()
-    out: list[Clone] = []
-    for root in roots:
-        base = os.path.expanduser(root)
-        for dirpath, dirnames, filenames in os.walk(base):
-            depth = dirpath[len(base):].count(os.sep)
-            if ".git" in dirnames or ".git" in filenames:
-                common = _common_dir(dirpath)
+    todo: list[tuple[str, str | None]] = []
+    with ThreadPoolExecutor(WORKERS) as pool:
+        for root in roots:
+            for path, common in _repos_under(os.path.expanduser(root), pool):
                 if common is None:
-                    out.append(Clone(dirpath, None, None, None, readable=False))
-                elif common and os.path.realpath(common) not in seen:
-                    seen.add(os.path.realpath(common))
-                    out.append(_clone_at(dirpath, common, keys))
-                if common and _linked_worktree(dirpath):
-                    dirnames[:] = []         # the same repository again: do not walk its checkout
-            dirnames[:] = [] if depth >= _MAX_DEPTH else \
-                [n for n in dirnames if n not in _SKIP_DIRS]
-    return out
+                    todo.append((path, None))
+                elif (real := os.path.realpath(common)) not in seen:
+                    seen.add(real)
+                    todo.append((path, common))
+        clones = list(pool.map(read, todo))
+    return [c if c.readable or t[1] is None else read(t) for c, t in zip(clones, todo)]
 
 
 def _fetch(path: str) -> bool:
