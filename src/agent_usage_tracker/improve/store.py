@@ -8,10 +8,12 @@ import re
 import sqlite3
 import subprocess
 import time
+from _thread import start_new_thread
 from collections import Counter
 from datetime import datetime, timezone
 from functools import lru_cache, partial
 from pathlib import Path
+from queue import Empty, SimpleQueue
 from typing import Any
 
 from ..collectors import claude_code, codex, cursor_cli, pi
@@ -123,6 +125,53 @@ def _source_session(path: Path, agent: str, budget: int) -> str | None:
         return None
 
 
+_HEADER_THREADS = 8
+
+
+def _source_sessions(sources: list[tuple[str, Path]],
+                     budget: int) -> dict[tuple[str, Path], str | None]:
+    """The _source_session of each (agent, path). Threads read them: opening a log is mostly
+    waiting for the disk or a virus scanner."""
+    found: dict[tuple[str, Path], str | None] = {}
+    todo = sources[:]
+    done: SimpleQueue[tuple[tuple[str, Path], str | None | BaseException]] = SimpleQueue()
+
+    def read() -> None:
+        while True:
+            try:
+                source = todo.pop()
+            except IndexError:
+                return
+            try:
+                done.put((source, _source_session(source[1], source[0], budget)))
+            except BaseException as exc:    # the waiting thread raises it
+                done.put((source, exc))
+
+    # No thread pool: a Ctrl-C or the audit's deadline that lands in its Python-level locks can
+    # leave one locked, and the exit then hangs. These calls are C, and nothing waits for the threads.
+    try:
+        for started in range(min(_HEADER_THREADS, len(sources))):
+            try:
+                start_new_thread(read, ())
+            except RuntimeError:        # the system allows no more threads
+                if not started:
+                    return {source: _source_session(source[1], source[0], budget) for source in sources}
+                break
+        waiting = len(sources)
+        while waiting:
+            try:
+                source, session = done.get(timeout=.2)  # Windows ignores Ctrl-C in an endless wait
+            except Empty:
+                continue
+            if isinstance(session, BaseException):
+                raise session
+            found[source] = session
+            waiting -= 1
+    finally:        # each thread ends after the log it is reading
+        todo.clear()
+    return found
+
+
 def _save_session(store: Store, evidence: dict[str, Any]) -> str:
     # Keep full text out of snapshots consumed by judges, views, and draft adapters.
     content = {event["id"]: {"text": event.pop("raw_text"),
@@ -201,11 +250,18 @@ def audit(store: Store, home: Path, *, days: int = 7, limit: int = 40,
     candidates: list[tuple[float, str, Path | dict[str, Any]]] = [
         (0, "t3", row) for row in t3_rows]
     candidates.extend(sorted(files, reverse=True))
-    for _stamp, agent, candidate in candidates:
+    linked_logs: set[tuple[str, Path]] | None = None
+    for position, (_stamp, agent, candidate) in enumerate(candidates):
         if len(sessions) >= limit:
-            linked_identity = (agent, _source_session(candidate, agent, max_bytes)) \
-                if isinstance(candidate, Path) else None
-            if linked_identity not in mirrors or supplement_reads >= 2 * limit:
+            if linked_logs is None:
+                # Only T3 rows add links and they come first, so `mirrors` is complete here.
+                linked_agents = {name for name, _ in mirrors}
+                rest = [(name, log) for _, name, log in candidates[position:]
+                        if isinstance(log, Path) and name in linked_agents]
+                linked_logs = {source for source, session in _source_sessions(rest, max_bytes).items()
+                               if (source[0], session) in mirrors}
+            if not isinstance(candidate, Path) or (agent, candidate) not in linked_logs \
+                    or supplement_reads >= 2 * limit:
                 counts["unread_sources"] += 1
                 continue
             supplement_reads += 1
