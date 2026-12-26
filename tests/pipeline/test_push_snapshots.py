@@ -139,6 +139,23 @@ def test_a_repeated_event_id_compares_with_the_row_before_it():
     assert (json.loads(attrs)["tool_calls"], event_id, ts) == (3, "t", _act().ts)
 
 
+def test_every_stored_row_of_an_event_id_is_updated_and_checked():
+    """Older Pi rows left one event_id under several timestamps."""
+    old = {"tool_calls": 1, "tool_errors": 0, "revision_sources": ["a"]}
+    grown = _turn("t", 2, ["a", "b"])
+    rows = [("start-ts", "fake", "turn", "test", old), ("end-ts", "fake", "turn", "test", old)]
+    cur = Cursor(rows)
+    push._write_activities(cur, [grown])
+    assert [params[1:] for _, params in cur.updates] == [("t", "start-ts"), ("t", "end-ts")]
+    assert not cur.inserts
+    other = ("other-ts", "another-agent", "turn", "test", old)
+    for stored in ([other, rows[0]], [rows[0], other]):
+        cur = Cursor(stored)
+        with pytest.raises(push.DeliveryError, match="identity"):
+            push._write_activities(cur, [grown])
+        assert not cur.updates
+
+
 def test_an_invalid_snapshot_stops_the_batch_before_any_write():
     cur = Cursor([])
     with pytest.raises(push.DeliveryError, match="revision source"):
