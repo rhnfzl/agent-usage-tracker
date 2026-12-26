@@ -204,6 +204,71 @@ def test_save_state_writes_only_the_names_it_owns(
             assert written["extra"] == extra
 
 
+def _whole_file_save(path: Path, mem: dict[str, Any], names: list[str]) -> bool:
+    """What a save must leave on disk, by the plain way: parse everything, merge, write everything."""
+    try:
+        disk = json.loads(path.read_text(encoding="utf-8"))
+    except (FileNotFoundError, ValueError):
+        disk = {}
+    before = json.dumps(disk)
+    if not isinstance(disk, dict):
+        disk = {}
+    if not isinstance(disk.get("collectors"), dict):
+        disk["collectors"] = {}
+    for name in names:
+        if name in mem:
+            disk["collectors"][name] = mem[name]
+        else:
+            disk["collectors"].pop(name, None)
+    path.write_text(json.dumps(disk, separators=(",", ":")), encoding="utf-8")
+    return json.dumps(disk) != before
+
+
+_NAME_LISTS = st.lists(_NAMES, unique=True, max_size=3)
+_WMS = st.dictionaries(_NAMES, _JSON, max_size=4)
+_COMPACT, _SPACED = (",", ":"), (", ", ": ")
+_FOREIGN = st.one_of(       # what another process, an editor or a crash can leave
+    st.none(),
+    st.sampled_from(["", "{cut", "[1]", '{"collectors":{', '{"collectors":{}}', '{"collectors":5}',
+                     '{"collectors":{"pi":1}', '{"collectors":{"pi":1}}x', '{"collectors":{"pi":1,}}',
+                     '{"collectors":{5:1}}', '{"collectors":{"pi":1,"pi":2}}']),
+    st.builds(lambda wms, extra, sep, ascii_: json.dumps(
+        {"collectors": wms, **extra}, separators=sep, ensure_ascii=ascii_),
+        _WMS, st.dictionaries(st.just("extra"), _JSON), st.sampled_from([_COMPACT, _SPACED]),
+        st.booleans()),
+)
+_STEPS = st.lists(st.one_of(
+    st.tuples(st.just("save"), _WMS, _NAME_LISTS),
+    st.tuples(st.just("load"), st.none(), st.none()),
+    st.tuples(st.just("foreign"), _FOREIGN, st.none()),
+), max_size=8)
+
+
+@settings(max_examples=200)
+@given(steps=_STEPS)
+def test_any_sequence_of_saves_leaves_what_a_whole_file_merge_would(steps: list[Any]) -> None:
+    """save_state reuses the texts it knows. Whatever other writers do in between, the file must
+    hold the same as when each save parses and merges all of it, and a change must reach the disk."""
+    with _workspace() as root, _stderr():
+        path, plain = root / "state.json", root / "plain.json"
+        for kind, value, names in steps:
+            if kind == "load":
+                state.load_state()
+            elif kind == "foreign":
+                for target in (path, plain):
+                    if value is None:
+                        target.unlink(missing_ok=True)
+                    else:
+                        target.write_bytes(value.encode("utf-8", "surrogatepass"))
+            else:
+                old = path.read_bytes() if path.exists() else None
+                state.save_state({"collectors": value}, names)
+                changed = _whole_file_save(plain, value, names)
+                assert json.dumps(json.loads(path.read_text(encoding="utf-8"))) == json.dumps(
+                    json.loads(plain.read_text(encoding="utf-8")))
+                assert changed or old == path.read_bytes()
+
+
 # --------------------------------------------------------------------------------------------
 # atomic write and JSON cache helpers, label files
 

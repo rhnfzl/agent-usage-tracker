@@ -402,3 +402,66 @@ def test_a_corrupt_fingerprint_rereads_the_file_instead_of_wedging(tmp_path):
         stream.write(b"three\n")
     rest, _ = consume(base, tmp_path, wm)
     assert _ids(rest) == ["one", "two", "three"]       # a re-read: the sink dedups the repeats
+
+
+def test_a_pass_is_judged_without_serialising_the_file_entries(tmp_path):
+    class Entry:
+        def __str__(self):      # what json.dumps(default=str) would call
+            raise AssertionError("a file entry was serialised")
+
+    path = tmp_path / "a.jsonl"
+    path.write_bytes(b"one\n")
+    wm = {"files": {"/elsewhere": Entry()}}
+    rows, passes = consume(source(lambda: [str(path)]), tmp_path, wm)
+    assert [row["event_id"] for row in rows] == ["one"] and passes == 2
+
+
+@pytest.mark.parametrize("name", ["claude_code", "codex", "pi"])
+def test_drain_sees_every_change_a_full_dump_of_the_watermark_would(tmp_path, monkeypatch, name):
+    """drain() trusts that a collector never edits a file entry in place."""
+    import json
+
+    from agent_usage_tracker import collectors
+    from agent_usage_tracker.collectors import REGISTRY, codex
+
+    monkeypatch.setattr(_util, "_MAX_LINES", 1)
+    monkeypatch.setattr(codex, "ARCHIVE_MAX_LINES", 1)
+    stamp = "2020-01-01T00:00:0"
+    usage = {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2}
+    path, lines = {
+        "claude_code": (".claude/projects/p/s.jsonl", [
+            {"type": "assistant", "uuid": f"u{i}", "sessionId": "s", "timestamp": f"{stamp}{i}Z",
+             "message": {"id": f"m{i}", "model": "m", "usage": {"input_tokens": 1}}}
+            for i in range(4)]),
+        "codex": (".codex/sessions/rollout-a.jsonl", [
+            {"type": "session_meta", "timestamp": f"{stamp}0Z", "payload": {"id": "s"}},
+            *({"type": "event_msg", "timestamp": f"{stamp}{i}Z", "payload": {
+                "type": "token_count", "info": {"last_token_usage": usage}}} for i in range(1, 4))]),
+        "pi": (".pi/agent/sessions/p/s.jsonl", [
+            {"type": "session", "id": "s", "timestamp": f"{stamp}0Z", "cwd": "/p"},
+            *({"type": "message", "id": f"m{i}", "timestamp": f"{stamp}{i}Z", "message": {
+                "role": "assistant", "model": "m", "provider": "p",
+                "usage": {"input": 1, "output": 1}}} for i in range(1, 4))]),
+    }[name]
+    log = tmp_path / path
+    log.parent.mkdir(parents=True)
+    log.write_text("".join(json.dumps(line) + "\n" for line in lines))
+    seen = []
+    real = collectors._seen
+
+    def both(wm):
+        seen.append((real(wm), json.dumps(wm, sort_keys=True, default=str)))
+        return seen[-1][0]
+    monkeypatch.setattr(collectors, "_seen", both)
+
+    cfg = config(tmp_path)
+    old = {"files": {}}     # first run: an upgrade step and every line; second run: nothing new
+    for passes in (5, 1):
+        seen.clear()
+        for batches in drain(REGISTRY[name].collect, cfg, old, name):
+            for _rows, advance in batches:
+                advance()
+        assert len(seen) == passes + 1
+        for (a, full_a), (b, full_b) in zip(seen, seen[1:]):
+            assert (a == b) == (full_a == full_b)
+    assert old["files"][str(log)]["off"] == log.stat().st_size
