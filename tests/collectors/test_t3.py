@@ -524,6 +524,25 @@ def test_native_scan_refreshes_proof_for_newer_rows(tmp_path, monkeypatch):
     c.close()
 
 
+def test_a_run_that_starts_during_the_link_read_is_read_again(tmp_path, monkeypatch):
+    during = []
+
+    def slow_read(cfg):
+        during.append(datetime.now(timezone.utc))
+        while datetime.now(timezone.utc) <= during[-1]:     # the read ends later, also on a coarse clock
+            pass
+        return {}
+
+    monkeypatch.setattr(t3, "native_bindings", slow_read)
+
+    def source(cfg, wm):
+        yield [UsageEvent("e", during[0].isoformat(), "claude_code", None, None)], lambda: None
+
+    for batches in drain(source, config(tmp_path), {}, "claude_code"):
+        list(batches)
+    assert len(during) == 2
+
+
 @pytest.mark.parametrize("name", REGISTRY)
 def test_links_are_read_only_for_collectors_t3_can_drive(tmp_path, monkeypatch, name):
     reads = []

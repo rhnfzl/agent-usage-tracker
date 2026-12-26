@@ -211,7 +211,9 @@ def test_a_save_parses_nothing_while_the_file_is_as_this_process_left_it(monkeyp
             mp.setattr(json.JSONDecoder, "raw_decode", parsed)
             state["collectors"]["codex"]["off"] = 2
             save_state(state, ["codex"])
-            save_state(state, ["pi"])           # unchanged
+            with monkeypatch.context() as unchanged:
+                unchanged.setattr(os, "replace", lambda *_a: pytest.fail("an unchanged save wrote"))
+                save_state(state, ["codex", "pi"])
             del state["collectors"]["gone"]
             save_state(state, ["gone"])
         assert p.read_text() == '{"collectors":{"codex":{"off":2},"pi":{"off":1}}}'
@@ -226,6 +228,14 @@ def test_a_same_size_write_by_another_process_is_not_taken_for_ours() -> None:
         state["collectors"]["codex"]["off"] = 5
         save_state(state, ["codex"])
         assert json.loads(p.read_text())["collectors"] == {"codex": {"off": 5}, "label": {"n": 2}}
+
+
+def test_our_own_text_with_something_after_it_is_a_corrupt_file() -> None:
+    with _state_file('{"collectors":{"codex":{"off":1},"pi":{}}}') as p:
+        state = load_state()
+        p.write_text(p.read_text() + "x")
+        save_state(state, ["codex"])
+        assert p.read_text() == '{"collectors":{"codex":{"off":1}}}'
 
 
 def test_a_failed_write_is_tried_again_by_the_next_save(monkeypatch) -> None:
