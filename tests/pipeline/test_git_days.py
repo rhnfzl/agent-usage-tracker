@@ -976,7 +976,8 @@ def test_every_kind_of_ref_change_reads_that_store_again(world, scans):
         "odd ref moves": lambda: _g(app, "update-ref", "refs/odd/x", _new(app)),
         "reset": lambda: _g(app, "update-ref", "refs/heads/main", "main~3"),
         "replaced": lambda: _g(app, "replace", "main", _new(app)),
-        "shallow": lambda: (app / ".git" / "shallow").write_text(_g(app, "rev-parse", "main") + "\n"),
+        "shallow": lambda: (app / ".git" / "shallow").write_bytes(
+            _g(app, "rev-parse", "main").encode() + b"\n"),
     }
     for what, step in steps.items():
         step()
@@ -986,7 +987,7 @@ def test_every_kind_of_ref_change_reads_that_store_again(world, scans):
 def test_a_ref_rewritten_with_the_same_size_and_time_is_seen(world, scans):
     ref = world / "projects" / "app" / ".git" / "refs" / "heads" / "main"
     before = ref.stat()
-    ref.write_text(_new(world / "projects" / "app", "main") + "\n")
+    ref.write_bytes(_new(world / "projects" / "app", "main").encode() + b"\n")
     os.utime(ref, ns=(before.st_atime_ns, before.st_mtime_ns))
     assert ref.stat().st_size == before.st_size and scans.logs() == 1
 
@@ -1009,8 +1010,8 @@ def test_a_reftable_store_is_remembered_and_read_after_a_change(world, scans):
 def test_a_store_that_depends_on_files_outside_it_is_read_every_time(world, scans, elsewhere):
     app = world / "projects" / "app"
     if elsewhere == "alternates":
-        (app / ".git" / "objects" / "info" / "alternates").write_text(
-            (world / "projects" / "demo_fn_tool" / ".git" / "objects").as_posix() + "\n")
+        (app / ".git" / "objects" / "info" / "alternates").write_bytes(
+            (world / "projects" / "demo_fn_tool" / ".git" / "objects").as_posix().encode() + b"\n")
     else:
         _g(app, "config", "include.path", str(world / "more"))
     assert (scans.logs(), scans.logs()) == (1, 1)
@@ -1041,7 +1042,7 @@ def test_a_failed_read_is_not_remembered_and_a_repaired_store_counts_again(world
     ref = app / ".git" / "refs" / "heads" / "late"
     held = world / "held"
     shutil.move(loose, held)
-    ref.write_text(sha + "\n")                  # as in a half-finished copy: the ref came first
+    ref.write_bytes(sha.encode() + b"\n")       # as in a half-finished copy: the ref came first
     assert (scans.logs(), scans.logs()) == (1, 1)
     loose.parent.mkdir(exist_ok=True)
     shutil.move(held, loose)
@@ -1066,7 +1067,7 @@ def test_lost_packs_are_noticed_and_a_lost_loose_object_keeps_the_counted_commit
     """The contract's choice: the refs still name the same commits, all counted when they were read."""
     app = world / "projects" / "app"
     sha = _g(app, "rev-parse", "main")
-    (app / ".git" / "objects" / sha[:2] / sha[2:]).unlink()
+    shutil.move(app / ".git" / "objects" / sha[:2] / sha[2:], world / "lost")
     full = git_days.scan_all(scans.cfg, TZ)
     memory = StoreMemory(lambda identity: "salted " + identity, scans.kept)
     found = git_days.scan_all(scans.cfg, TZ, memory=memory)
@@ -1075,9 +1076,8 @@ def test_lost_packs_are_noticed_and_a_lost_loose_object_keeps_the_counted_commit
     _g(tool, "gc", "-q")
     memory = StoreMemory(memory.key, memory.kept)
     assert git_days.scan_all(scans.cfg, TZ, memory=memory).failed == 0
-    for pack in (tool / ".git" / "objects" / "pack").glob("*.pack"):
-        pack.chmod(0o644)                       # Windows will not delete a read-only file
-        pack.unlink()
+    for pack in list((tool / ".git" / "objects" / "pack").glob("*.pack")):
+        shutil.move(pack, world / pack.name)
     memory = StoreMemory(memory.key, memory.kept)
     assert git_days.scan_all(scans.cfg, TZ, memory=memory).failed == 1
 
@@ -1098,7 +1098,7 @@ def test_moved_deleted_and_damaged_clones_match_a_full_scan(world, scans):
     assert (scans.logs(), scans.logs()) == (1, 0)
     shutil.rmtree(outside / ".git" / "worktrees")               # its only way in is gone
     assert scans.logs() == 0
-    shutil.rmtree(projects / "other")
+    shutil.move(projects / "other", world / "elsewhere")
     assert scans.logs() == 0 and len(scans.kept) == 1
 
 
