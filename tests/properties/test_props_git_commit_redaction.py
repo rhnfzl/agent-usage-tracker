@@ -924,7 +924,7 @@ def test_a_clones_own_config_never_makes_aut_run_a_command(
 @given(st.booleans())
 @settings(max_examples=4)
 def test_a_fetch_that_times_out_ends_git_with_or_without_killpg(with_killpg: bool) -> None:
-    """94e91db: a fetch that outlives FETCH_TIMEOUT_S ends its git child and returns False, on a
+    """94e91db: a fetch that outlives FETCH_TIMEOUT_S ends its git child and returns None, on a
     platform with process groups and on one without (Windows, where kill() ends git). The
     no-killpg path must not raise AttributeError out of the timeout handler."""
     started: list[subprocess.Popen[bytes]] = []
@@ -942,7 +942,7 @@ def test_a_fetch_that_times_out_ends_git_with_or_without_killpg(with_killpg: boo
             mock.patch.object(og, "FETCH_TIMEOUT_S", 0.05),
             mock.patch.object(og, "os", fake_os),
         ):
-            assert og._fetch("/nowhere") is False
+            assert og._fetch("/nowhere") is None
         assert len(started) == 1 and started[0].poll() is not None
     finally:
         for p in started:

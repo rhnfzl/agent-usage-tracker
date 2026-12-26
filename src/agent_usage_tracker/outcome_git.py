@@ -15,11 +15,13 @@ import signal
 import subprocess  # nosec B404 # argv lists only, no shell in this module
 import tempfile
 import time
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from glob import escape as glob_escape
 from glob import glob
-from typing import Any, NamedTuple
+from typing import Any, NamedTuple, TypeVar
+from urllib.parse import urlsplit
 
 from .git_safe import git_argv, git_env
 from .repo_keys import RepoKeys, repo_identity
@@ -29,12 +31,16 @@ DECIDE_S = 14 * DAY          # undecided until day 14; also the revert and survi
 FETCH_TIMEOUT_S = 30
 PATCH_ID_TIMEOUT_S = 600     # one clone's `git log -p | git patch-id`; a giant repo takes minutes
 WORKERS = 8                  # git and gh calls in flight at once
+SILENT_CALLS = 8             # a host with this many timeouts and no answer is asked one at a time ...
+SILENT_TRIES = 3             # ... and no more once this many of those lone calls time out too
 BLAME_FILES = 30             # survival blames at most this many files per commit
 _REVERTS = re.compile(r"This reverts commit ([0-9a-f]{7,40})")
 _SKIP_DIRS = {"node_modules", ".venv", "venv", "__pycache__", ".git", ".tox"}
 _MAX_DEPTH = 6
 # A partial clone asks its remote for every full sha it lacks, one connection each.
 _LOCAL_ONLY = {"GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": ""}
+_Job = TypeVar("_Job")
+_Answer = TypeVar("_Answer")
 
 
 def run_git(path: str, *args: str, inp: str | None = None, timeout: float = 300,
@@ -57,6 +63,7 @@ class Clone:
     default: str | None       # origin/HEAD's target ref, or an origin main/master/develop
     fetched_at: float = 0.0   # when origin was last fetched (FETCH_HEAD, or this run's fetch)
     readable: bool = True     # False: git failed reading its refs, so `default` says nothing
+    host: str | None = None   # scheme://host[:port] of origin (memory only), None for a local path
 
 
 def default_ref(path: str, *, timeout: float = 10) -> tuple[str | None, bool]:
@@ -109,6 +116,21 @@ def _origin_ids(url: str, keys: RepoKeys) -> tuple[str | None, str | None]:
                             if ident.startswith("github.com/") else None)
 
 
+def _host(url: str) -> str | None:
+    """scheme://host[:port] of a remote URL without its credentials, None for a local path. The
+    scheme counts: a network that drops ssh often still lets https through to the same host."""
+    if "://" in url:
+        try:
+            u = urlsplit(url)
+        except ValueError:
+            return None
+        netloc = u.netloc.rpartition("@")[2]
+        return f"{u.scheme}://{netloc}".lower() if netloc else None
+    # [user@]host:path, and [::1]:path; one letter is a Windows drive
+    m = re.match(r"(?:[^/:@]*@)?(\[[^/\]]+\]|[^/:]{2,}):", url)
+    return f"ssh://{m[1]}".lower() if m else None
+
+
 def _origin_url(path: str) -> str | None:
     """origin's URL, "" for a clone without one, None when git failed to say."""
     remotes = run_git(path, "remote", timeout=10)
@@ -119,12 +141,13 @@ def _origin_url(path: str) -> str | None:
 
 def _clone_at(path: str, common: str, keys: RepoKeys) -> Clone:
     url = _origin_url(path)
-    key, slug = _origin_ids((url or "").strip(), keys)
+    origin = (url or "").strip()
+    key, slug = _origin_ids(origin, keys)
     heads = glob(os.path.join(glob_escape(common), "FETCH_HEAD")) + glob(
         os.path.join(glob_escape(common), "worktrees", "*", "FETCH_HEAD"))
     default, readable = _default_ref(path)
     return Clone(path, key, slug, default, max((os.path.getmtime(h) for h in heads), default=0.0),
-                 readable and url is not None)
+                 readable and url is not None, _host(origin))
 
 
 def _linked_worktree(path: str) -> bool:
@@ -160,10 +183,62 @@ def find_clones(roots: list[str], keys: RepoKeys) -> list[Clone]:
     return out
 
 
-def _fetch(path: str) -> bool:
+class SilentHosts:
+    """The hosts that never answered in this run, and their timeouts. One answer clears a host for
+    the rest of the run. A failure that comes back in time (a deleted remote, no login) is neither.
+    None (no host) is always asked. Pool threads share this: each update is one atomic operation."""
+
+    def __init__(self) -> None:
+        self._up: set[str | None] = {None}
+        self._late: dict[str | None, list[str]] = {}      # the repo of each timeout
+        self._alone: dict[str | None, list[str]] = {}     # the repo of each lone timeout
+
+    def heard(self, host: str | None, repo: str, answer: bool | None, *, alone: bool) -> None:
+        """answer: True when host answered, None when it did not in time, False for a failure."""
+        if answer:
+            self._up.add(host)
+        elif answer is None:
+            self._late.setdefault(host, []).append(repo)
+            if alone:
+                self._alone.setdefault(host, []).append(repo)
+
+    def silent(self, host: str | None) -> bool:
+        return host not in self._up and len(self._late.get(host, ())) >= SILENT_CALLS
+
+    def dead(self, host: str | None) -> bool:
+        return self.silent(host) and len(self._alone.get(host, ())) >= SILENT_TRIES
+
+    def tries(self, host: str | None, repo: str) -> tuple[int, int]:
+        """Sorts the repo to try alone next first: one slow repo says little about its host."""
+        return self._alone.get(host, []).count(repo), self._late.get(host, []).count(repo)
+
+
+def ask_all(jobs: list[_Job], where: Callable[[_Job], tuple[str | None, str]],
+            ask: Callable[[_Job], tuple[bool | None, _Answer]],
+            hosts: SilentHosts) -> dict[int, _Answer]:
+    """index -> the answer to jobs[index], WORKERS at a time, without the jobs of a dead host.
+    where: a job's (host, repo). ask: (SilentHosts.heard's answer, the answer to return)."""
+    got: dict[int, _Answer] = {}
+
+    def one(i: int, alone: bool = False) -> None:
+        host, repo = where(jobs[i])
+        if alone or not hosts.silent(host):
+            answer, got[i] = ask(jobs[i])
+            hosts.heard(host, repo, answer, alone=alone)
+
+    with ThreadPoolExecutor(WORKERS) as pool:
+        while left := [i for i, j in enumerate(jobs) if i not in got and not hosts.dead(where(j)[0])]:
+            if todo := [i for i in left if not hosts.silent(where(jobs[i])[0])]:
+                list(pool.map(one, todo))
+            else:      # the link to itself, another repo each time: an answer reopens the pool
+                one(min(left, key=lambda i: hosts.tries(*where(jobs[i]))), alone=True)
+    return got
+
+
+def _fetch(path: str) -> bool | None:
     """Fetch origin's refs and nothing else: no gc or maintenance (it could prune objects later
     runs need), no FETCH_HEAD, no submodules, no prompt. On timeout SIGTERM the process group so
-    git removes its lock files, then SIGKILL."""
+    git removes its lock files, then SIGKILL, and return None: the remote did not answer."""
     cmd = git_argv(path, "fetch", "--quiet", "--no-tags", "--no-auto-maintenance",
                    "--no-write-fetch-head", "--no-recurse-submodules", "origin")
     try:
@@ -184,21 +259,32 @@ def _fetch(path: str) -> bool:
                 break
             except (OSError, subprocess.TimeoutExpired):
                 pass        # already gone, or it ignored SIGTERM: on to SIGKILL
-        return False
+        return None
 
 
 def fetch_clones(clones: list[Clone]) -> tuple[int, int]:
-    """`git fetch` each clone, FETCH_TIMEOUT_S each; (ok, failed). A failure is retried once."""
-    def fetch(c: Clone) -> bool:
-        if not _fetch(c.path):
-            return False
-        c.fetched_at = time.time()
-        return True
+    """`git fetch` each clone, FETCH_TIMEOUT_S each; (ok, failed). A failure is retried once. The
+    clones left of a host that never answers are not asked, and count as failed."""
+    hosts = SilentHosts()
 
-    with ThreadPoolExecutor(WORKERS) as pool:
-        done = list(pool.map(fetch, clones))
+    def where(c: Clone) -> tuple[str | None, str]:
+        return c.host, c.key or c.path
+
+    def fetch(c: Clone) -> tuple[bool | None, bool]:
+        got = _fetch(c.path)
+        if got:
+            c.fetched_at = time.time()
+        return got, bool(got)
+
+    done = ask_all(clones, where, fetch, hosts)
     # The pool shares one link inside each time limit: a clone that failed gets it to itself once.
-    ok = sum(d or fetch(c) for d, c in zip(done, clones))
+    left = [c for i, c in enumerate(clones) if not done.get(i)]
+    ok = len(clones) - len(left)
+    while left := [c for c in left if not hosts.dead(c.host)]:
+        c = left.pop(min(range(len(left)), key=lambda i: hosts.tries(*where(left[i]))))
+        answer, got = fetch(c)
+        hosts.heard(*where(c), answer, alone=True)
+        ok += got
     return ok, len(clones) - ok
 
 
@@ -399,7 +485,8 @@ def survival(clone: Clone, target: str, merge_t: float) -> float | None:
 
 
 def gh_merged(github_slug: str, sha: str) -> bool | None:
-    """True when a merged PR of github_slug contains sha; None when gh is missing or fails."""
+    """True when a merged PR of github_slug contains sha; None when gh is missing or fails.
+    Raises TimeoutError when GitHub did not answer in time."""
     if not shutil.which("gh"):
         return None
     try:
@@ -408,6 +495,8 @@ def gh_merged(github_slug: str, sha: str) -> bool | None:
              sha, "--json", "number", "--limit", "1"], capture_output=True,
             text=True, timeout=FETCH_TIMEOUT_S)
         return bool(json.loads(r.stdout)) if r.returncode == 0 else None
+    except subprocess.TimeoutExpired as exc:
+        raise TimeoutError from exc
     except (OSError, subprocess.SubprocessError, ValueError):
         return None
 

@@ -482,12 +482,20 @@ a linked worktree, so a separate repository there (or a submodule's checkout) is
   failed read, unless git says no repository is there at all. Such a git failure is counted as
   `repo_unreadable` or `survival_failed` in the run's report. A run with any `repo_unreadable`,
   `fetch_failed`, `gh_failed` or `survival_failed` sends a `degraded` heartbeat with error
-  `GitReadFailed`, prints the counts on stderr and still exits 0.
+  `GitReadFailed`, prints the counts on stderr, saves what it finished and exits 1.
 - `--fetch` (or `outcome_fetch = true`) runs `git fetch --upload-pack=git-upload-pack --quiet
   --no-tags --no-auto-maintenance --no-write-fetch-head --no-recurse-submodules origin` only in
   a clone whose origin's repo_key a commit row carries (eight at a time, 30 s
   each, then SIGTERM so git removes its locks; a failure is retried once on its own, then skipped and counted) and turns on the
-  gh lookup. A gh answer already cached still counts without it, needing no network. Without it,
+  gh lookup. A gh lookup waits 30 s too, with no retry.
+  A host that never answers is not asked for every clone. After eight timeouts and no answer in
+  this run, its calls go one at a time, another repo each time where there is one. One answer and
+  the host is asked as usual for the rest of the run. Three of those lone calls timing out, and the
+  rest of its clones and retries are skipped. The host is the scheme, name and port of origin, so
+  ssh and https to one name are apart. gh lookups follow the same rule. A failure that comes back
+  in time (a deleted remote, no login) is neither an answer nor a timeout. What was not asked
+  counts as `fetch_failed` or `gh_failed`, exactly like a call that failed.
+  A gh answer already cached still counts without `--fetch`, needing no network. Without `--fetch`,
   any other commit whose GitHub PR was squash-merged ends `abandoned`, so set
   `outcome_fetch = true` on the machine that runs the nightly job. A dry run reads the sink and the clones as they are and changes nothing: no
   rows, no cache, no heartbeat, no new `repo_key.salt`, no fetch and no gh even with `--fetch` or `outcome_fetch` (so a
