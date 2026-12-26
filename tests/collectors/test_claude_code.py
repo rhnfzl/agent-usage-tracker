@@ -186,8 +186,9 @@ def test_log_listing_raises_what_a_thread_raised(tmp_path, monkeypatch) -> None:
             raise MemoryError
         return scandir(folder)
 
-    monkeypatch.setattr(os, "scandir", out_of_memory)
-    with pytest.raises(MemoryError):
+    # Put back at once: pytest itself lists tmp_path when it cleans up.
+    with monkeypatch.context() as patch, pytest.raises(MemoryError):
+        patch.setattr(os, "scandir", out_of_memory)
         claude_code._log_files(root)
 
 

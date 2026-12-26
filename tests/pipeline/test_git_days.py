@@ -1255,9 +1255,10 @@ def test_the_last_level_is_looked_up_not_listed(world, monkeypatch):
         folder.mkdir()
         folder.chmod(mode)
     listed, real = [], os.scandir
-    monkeypatch.setattr(os, "scandir", lambda path: listed.append(Path(path).name) or real(path))
     try:
-        found = git_days.scan_all(_cfg(world), TZ)
+        with monkeypatch.context() as patch:    # put back at once: pytest itself lists the folder later
+            patch.setattr(os, "scandir", lambda path: listed.append(Path(path).name) or real(path))
+            found = git_days.scan_all(_cfg(world), TZ)
     finally:
         for folder in blocked:
             folder.chmod(0o755)
