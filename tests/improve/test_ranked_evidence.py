@@ -317,7 +317,7 @@ def test_oversize_scope_is_refused_before_redaction_and_indexing(tmp_path, monke
     monkeypatch.setattr(ranked_search.sqlite3, "connect", traced)
     with pytest.raises(ranked_search.WordSearchUnavailable):
         Evidence("full", store, audit).search("cache", mode="ranked")
-    assert statements and not any("INSERT INTO events" in text for text in statements)
+    assert statements and not any("INTO events" in text for text in statements)
 
 
 def test_byte_limit_counts_encoded_text(tmp_path, monkeypatch):

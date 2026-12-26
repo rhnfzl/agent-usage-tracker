@@ -358,19 +358,22 @@ class Evidence:
             model = self._ranked.model_id if chosen in ("semantic", "hybrid") else None
             return digest([scope, query, chosen, group_by_session, model])[:24]
 
+        def too_many(observe_file: Callable[[Path], None]) -> bool:
+            total = 0
+            with suppress(AutError):  # The full read reports a damaged record.
+                for _, _, row in sessions(0, with_text=False, observe_file=observe_file):
+                    total += sum(map(matches, row["events"]))
+                    if total > MAX_EVENTS:
+                        return True
+            return False
+
         def entries(observe_file: Callable[[Path], None]) -> Iterator[dict[str, Any]]:
             # Counting is far cheaper than redacting 50,000 events only to discard them.
             # An argument path can drop events later, so its count is not known here.
-            if self.content == "redacted" and pointer is None and (
-                    self.bundled or self._snapshot_bytes(keys) > COUNT_FIRST_BYTES):
-                total = 0
-                with suppress(AutError):  # The full read below reports a damaged record.
-                    for _, _, row in sessions(0, with_text=False, observe_file=observe_file):
-                        total += sum(map(matches, row["events"]))
-                        if total > MAX_EVENTS:
-                            break
-                if total > MAX_EVENTS:
-                    raise WordSearchUnavailable(TOO_LARGE)
+            if (self.content == "redacted" and pointer is None
+                    and (self.bundled or self._snapshot_bytes(keys) > COUNT_FIRST_BYTES)
+                    and too_many(observe_file)):
+                raise WordSearchUnavailable(TOO_LARGE)
             for _, key, row in sessions(0, with_text=True, observe_file=observe_file):
                 for event in row["events"]:
                     if matches(event) and (candidate := hit(key, row, event)) is not None:

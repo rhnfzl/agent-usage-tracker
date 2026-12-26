@@ -82,25 +82,26 @@ class _Index:
         db = self.db
         db.execute("PRAGMA temp_store = MEMORY")
         try:
-            db.execute("CREATE VIRTUAL TABLE events USING fts5(body, hit UNINDEXED)")
+            db.execute("CREATE TABLE candidates (id INTEGER PRIMARY KEY, body, hit)")
+            db.execute("CREATE VIRTUAL TABLE events USING fts5("
+                       "body, hit UNINDEXED, content=candidates, content_rowid=id)")
         except sqlite3.OperationalError as exc:
             if "no such module: fts5" not in str(exc):
                 raise
             raise WordSearchUnavailable("evidence: SQLite FTS5 is unavailable; use exact search") from exc
-        # Collect before indexing: a scope over the limit would only throw the index away.
-        # Encoded text bounds the memory: one emoji makes Python use four bytes per character.
-        rows: list[tuple[bytes, bytes]] = []
-        size = 0
-        for candidate in candidates:
-            body = candidate.pop("text").encode("utf-8")
-            hit = json.dumps(candidate, ensure_ascii=False).encode("utf-8")
-            size += len(body) + len(hit)
-            if len(rows) >= MAX_EVENTS or size > MAX_BYTES:
-                raise WordSearchUnavailable(TOO_LARGE)
-            rows.append((body, hit))
+        count = size = 0
         with db:
-            db.executemany("INSERT INTO events VALUES (CAST(? AS TEXT), CAST(? AS TEXT))", rows)
-        return len(rows)
+            for candidate in candidates:
+                body = candidate.pop("text")
+                hit = json.dumps(candidate, ensure_ascii=False)
+                count += 1
+                size += len(body.encode("utf-8")) + len(hit.encode("utf-8"))
+                if count > MAX_EVENTS or size > MAX_BYTES:
+                    raise WordSearchUnavailable(TOO_LARGE)
+                db.execute("INSERT INTO candidates (body, hit) VALUES (?, ?)", (body, hit))
+            # Index only now: a scope over the limit would throw the index away.
+            db.execute("INSERT INTO events (events) VALUES ('rebuild')")
+        return count
 
     def page(self, expression: str, query: str, offset: int,
              limit: int) -> tuple[list[dict[str, Any]], bool, int]:
