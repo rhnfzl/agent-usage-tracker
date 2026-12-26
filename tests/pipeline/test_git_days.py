@@ -10,24 +10,30 @@ Locks the rules:
     or under half the best recent run's stores writes nothing and keeps the last good state;
   - `aut scan` runs it at most once per 20 h when enabled, retries a failure after 6 h (a
     source that stays unreadable for two days: once per 20 h), and its failure never fails the scan;
-  - no repo name, SHA or email reaches the output.
+  - no repo name, SHA or email reaches the output;
+  - a store whose refs did not change is not read again, here or on a remote host, and the answer is
+    that of a full read.
 """
 
 from __future__ import annotations
 
+import itertools
 import json
 import os
 import shutil
 import subprocess
 import sys
+import threading
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from agent_usage_tracker import cli, git_days, push, scan
 from agent_usage_tracker.config import AutError, Config, load_config
-from agent_usage_tracker.state import load_state
+from agent_usage_tracker.git_day_cache import StoreMemory, common_dir, store_state
+from agent_usage_tracker.state import load_state, save_state
 from fake_psycopg import _fake_psycopg
 
 TZ = timezone(timedelta(hours=1))           # a fixed zone: Windows CI has no tz database
@@ -233,8 +239,8 @@ def test_dry_run_prints_year_totals_and_touches_nothing(world, monkeypatch, caps
 
 
 class _Proc:
-    def __init__(self, rc: int, out: str = "") -> None:
-        self.returncode, self.stdout, self.stderr = rc, out, ""
+    def __init__(self, rc: int, out: bytes = b"") -> None:
+        self.returncode, self.stdout, self.stderr = rc, out, b""
 
 
 def test_remote_is_read_over_batch_ssh_and_a_failed_host_blocks_the_write(world, monkeypatch):
@@ -244,17 +250,21 @@ def test_remote_is_read_over_batch_ssh_and_a_failed_host_blocks_the_write(world,
         calls.append((argv, kw))
         if argv[-3] == "down":
             return _Proc(255)
+        if len(calls) == 1:         # the list of clones; the second call reads them
+            return _Proc(0, b"\x01/srv/x/demo_ui_tool/.git\n\x01/srv/y/.git\n")
         return _Proc(0, f"\x01/srv/x/demo_ui_tool/.git\nabc\t2026-11-05T10:00:00+00:00"
-                        f"\t{SHARED}\n\x01/srv/y/.git\nabc\t2026-11-05T10:00:00+00:00\t{ME}\n")
+                        f"\t{SHARED}\n\x01/srv/y/.git\nabc\t2026-11-05T10:00:00+00:00\t{ME}\n"
+                        "\x06\n".encode())
 
     monkeypatch.setattr(git_days.subprocess, "run", fake_run)
     cfg = _cfg(world, git_days_roots=(), git_days_remotes=(("vm", ("~/p",)), ("down", ("/q",))))
     found = git_days.scan_all(cfg, TZ)
-    argv, kw = calls[0]
-    assert argv[:2] == ["ssh", "-o"] and "BatchMode=yes" in argv \
-        and any(a.startswith("ConnectTimeout=") for a in argv) and argv[-2:] == ["sh", "-s"]
-    assert "ClearAllForwardings=yes" in argv
-    assert '"$HOME"/' in kw["input"] and "core.fsmonitor=" in kw["input"]
+    assert [argv[-3] for argv, _ in calls] == ["vm", "vm", "down"]
+    for argv, _ in calls:
+        assert argv[:2] == ["ssh", "-o"] and "BatchMode=yes" in argv \
+            and any(a.startswith("ConnectTimeout=") for a in argv) and argv[-2:] == ["sh", "-s"]
+        assert "ClearAllForwardings=yes" in argv
+    assert b'"$HOME"/' in calls[0][1]["input"] and b"core.fsmonitor=" in calls[1][1]["input"]
     assert (found.stores, found.failed) == (2, 1)
     assert git_days.day_counts(found.commits, date(2026, 11, 5), date(2026, 11, 5)) == \
         {date(2026, 11, 5): 1}              # one SHA, counted once
@@ -908,3 +918,576 @@ def test_bad_since_or_empty_remote_roots_is_refused(tmp_path, monkeypatch, body,
     monkeypatch.setenv("AUT_CONFIG", str(conf))
     with pytest.raises(AutError, match=msg):
         load_config()
+
+
+# --- stores that did not change ------------------------------------------------------------------
+
+def _salted(identity: str) -> str:
+    return "salted " + identity
+
+
+class _Scans:
+    """Scans with last run's stores remembered; each must give the answer of a full scan."""
+
+    def __init__(self, world: Path, monkeypatch, remote: bool = False) -> None:
+        self.cfg, self.kept, self.calls = _cfg(world), {}, []
+        real, real_ask = git_days._read_git, git_days._ask
+        monkeypatch.setattr(git_days, "_read_git",
+                            lambda path, sub, *a: self.calls.append(sub) or real(path, sub, *a))
+        if remote:
+            monkeypatch.setattr(git_days, "_ssh_argv", lambda host: ["sh", "-s"])
+            monkeypatch.setattr(git_days, "_ask", lambda *a: self._read(a[2], real_ask(*a)))
+            self.cfg = _cfg(world, git_days_roots=(),
+                            git_days_remotes=(("vm", self.cfg.git_days_roots),))
+
+    def _read(self, script: str, answer: list[str] | None) -> list[str] | None:
+        if answer is not None and "\ngits()" in script:
+            self.calls += ["rev-parse"] + [
+                "log" for line in answer[:answer.index("\x06")] if line.startswith("\x01/")]
+        return answer
+
+    def scan(self) -> tuple[git_days.Found, dict[str, date]]:
+        """(what was found, the salted commits) of a scan that takes and leaves remembered stores."""
+        source = "salted source/" + json.dumps(["remote", *self.cfg.git_days_remotes[0]]) \
+            if self.cfg.git_days_remotes else ""
+        found = git_days.scan_all(self.cfg, TZ, memory=StoreMemory(
+            _salted, {} if source else self.kept, remotes={source: self.kept}))
+        memory = found.sources[0][1].memory
+        self.kept = memory.kept
+        return found, memory.commits
+
+    def logs(self) -> int:
+        """How many stores this scan read with git."""
+        full = git_days.scan_all(self.cfg, TZ)
+        self.calls.clear()
+        found, commits = self.scan()
+        assert not found.commits and (found.stores, found.failed) == (full.stores, full.failed)
+        assert commits == {"salted commit/" + sha: d for sha, d in full.commits.items()}
+        return self.calls.count("log")
+
+
+@pytest.fixture(params=["local", "remote"])
+def scans(world, monkeypatch, request):
+    if request.param == "remote" and sys.platform == "win32":
+        pytest.skip("the remote script is POSIX sh")
+    s = _Scans(world, monkeypatch, request.param == "remote")
+    assert s.logs() == 2 and s.logs() == 0 and s.calls == []       # unchanged: not one git process
+    return s
+
+
+@pytest.fixture
+def git_shim(world, monkeypatch):
+    """Puts sh lines in front of every git that a remote script starts. $* holds its arguments."""
+    def put(lines: str) -> None:
+        shim = world / "shim"
+        shim.mkdir()
+        (shim / "git").write_text(f"#!/bin/sh\nreal={shutil.which('git')}\n{lines}\n"
+                                  'exec "$real" "$@"\n')
+        (shim / "git").chmod(0o755)
+        monkeypatch.setenv("PATH", f"{shim}{os.pathsep}{os.environ['PATH']}")
+    return put
+
+
+_serial = itertools.count()
+
+
+def _new(repo: Path, *parent: str) -> str:
+    """A commit of the owner's that no ref names yet."""
+    return _g(repo, "commit-tree", _g(repo, "rev-parse", "HEAD^{tree}"), "-m", str(next(_serial)),
+              *(x for p in parent for x in ("-p", p)), when="2026-11-05T10:00:00+00:00")
+
+
+def test_every_kind_of_ref_change_reads_that_store_again(world, scans):
+    app, out = world / "projects" / "app", world / "outside"
+
+    def linked_ref() -> None:       # refs/worktree/* of a linked worktree lie in its own folder
+        _g(out, "update-ref", "refs/worktree/x", _new(app))
+
+    steps = {
+        "commit": lambda: _g(app, "commit", "-q", "--allow-empty", "-m", "x"),
+        "remote ref": lambda: _g(app, "update-ref", "refs/remotes/origin/a/b", _new(app)),
+        "remote ref gone": lambda: _g(app, "update-ref", "-d", "refs/remotes/origin/a/b"),
+        "tag": lambda: _g(app, "tag", "t", _new(app)),
+        "packed": lambda: _g(app, "pack-refs", "--all"),
+        "packed ref moved": lambda: _g(app, "update-ref", "refs/tags/t", _new(app)),
+        "worktree": lambda: _g(app, "worktree", "add", "-q", "--detach", str(out)),
+        "detached work": lambda: _g(out, "commit", "-q", "--allow-empty", "-m", "y"),
+        "own ref": linked_ref,
+        "HEAD on it": lambda: _g(out, "symbolic-ref", "HEAD", "refs/worktree/x"),
+        "it moves": linked_ref,
+        "worktree gone": lambda: _g(app, "worktree", "remove", "--force", str(out)),
+        "odd ref": lambda: _g(app, "update-ref", "refs/odd/x", _new(app)),
+        "HEAD on odd ref": lambda: _g(app, "symbolic-ref", "HEAD", "refs/odd/x"),
+        "odd ref moves": lambda: _g(app, "update-ref", "refs/odd/x", _new(app)),
+        "reset": lambda: _g(app, "update-ref", "refs/heads/main", "main~3"),
+        "replaced": lambda: _g(app, "replace", "main", _new(app)),
+        "shallow": lambda: (app / ".git" / "shallow").write_bytes(
+            _g(app, "rev-parse", "main").encode() + b"\n"),
+        "config": lambda: _g(app, "config", "some.key", "x"),
+        "worktree config": lambda: (app / ".git" / "config.worktree").write_bytes(b"[some]\n\tkey = y\n"),
+    }
+    for what, step in steps.items():
+        step()
+        assert (scans.logs(), scans.logs()) == (1, 0), what
+
+
+def test_a_ref_rewritten_with_the_same_size_and_time_is_seen(world, scans):
+    ref = world / "projects" / "app" / ".git" / "refs" / "heads" / "main"
+    before = ref.stat()
+    ref.write_bytes(_new(world / "projects" / "app", "main").encode() + b"\n")
+    os.utime(ref, ns=(before.st_atime_ns, before.st_mtime_ns))
+    assert ref.stat().st_size == before.st_size and scans.logs() == 1
+
+
+@pytest.mark.parametrize("moves", ["back, and undone later", "forward after the log"])
+def test_a_store_whose_refs_move_while_git_reads_is_read_again(world, scans, monkeypatch, moves):
+    app = world / "projects" / "app"
+    tip = _new(app, "main")
+    _g(app, "update-ref", "refs/heads/main", tip)
+    if scans.cfg.git_days_remotes:
+        ask = git_days._ask
+        moved = _new(app, "main")
+
+        def moving_host(i, host, script, *rest):
+            if "\ngits()" in script:
+                back = moves.startswith("back")
+                where = "gits | while" if back else "printf '\\006\\n'"
+                move = f"git -C {app} update-ref refs/heads/main {'main~1' if back else moved}\n"
+                assert script.count(where) == 1
+                script = script.replace(where, move + where)
+            return ask(i, host, script, *rest)
+
+        with monkeypatch.context() as m:
+            m.setattr(git_days, "_ask", moving_host)
+            _, commits = scans.scan()
+        assert ("salted commit/" + tip in commits) is moves.startswith("forward")
+        if moves.startswith("back"):
+            _g(app, "update-ref", "refs/heads/main", tip)
+        assert (scans.logs(), scans.logs()) == (1, 0)
+        return
+    real = git_days._read_git
+
+    def moving(path, sub, *args):
+        if sub == "worktree" and moves.startswith("back"):
+            _g(app, "update-ref", "refs/heads/main", "main~1")
+        r = real(path, sub, *args)
+        if sub == "log" and moves.startswith("forward"):
+            _g(app, "update-ref", "refs/heads/main", _new(app, "main"))
+        return r
+
+    with monkeypatch.context() as m:
+        m.setattr(git_days, "_read_git", moving)
+        _, commits = scans.scan()
+    assert ("salted commit/" + tip in commits) is moves.startswith("forward")
+    if moves.startswith("back"):
+        _g(app, "update-ref", "refs/heads/main", tip)
+    assert (scans.logs(), scans.logs()) == (1, 0)       # each equal to a full scan
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs FIFOs")
+@pytest.mark.parametrize("name", ["refs/heads/pipe", "packed-refs", "info/grafts", "commondir"])
+def test_a_fifo_in_a_store_is_left_to_git_and_never_opened(world, name):
+    app = world / "projects" / "app"
+    (app / ".git" / "info").mkdir(exist_ok=True)
+    os.mkfifo(app / ".git" / name)
+    got: list = []
+    # in a thread, because opening the FIFO would block this test for ever
+    reader = threading.Thread(daemon=True, target=lambda: got.append(
+        common_dir(str(app)) if name == "commondir" else store_state(str(app / ".git"))))
+    reader.start()
+    reader.join(20)
+    assert got == [None]
+
+
+def test_grafts_and_refs_kept_elsewhere_are_not_missed(world, scans):
+    app = world / "projects" / "app"
+    (app / ".git" / "info").mkdir(exist_ok=True)
+    (app / ".git" / "info" / "grafts").write_bytes(_g(app, "rev-parse", "main").encode() + b"\n")
+    assert scans.logs() == 1                            # the graft hides all older commits
+    (app / ".git" / "info" / "grafts").unlink()
+    scans.logs()
+    assert scans.logs() == 0 and store_state(str(app / ".git"))
+    _g(app, "config", "extensions.refStorage", "files:///elsewhere")
+    assert store_state(str(app / ".git")) is None
+
+
+def test_a_stray_file_among_the_worktrees_does_not_stop_the_remembering(world, scans):
+    (world / "projects" / "app" / ".git" / "worktrees" / ".DS_Store").write_bytes(b"x")
+    assert scans.logs() == 0
+
+
+@pytest.mark.parametrize("name", [".wt", "..wt"])
+def test_a_worktree_whose_name_starts_with_a_dot_is_noticed(world, scans, name):
+    """Older gits name one after its folder, dot included."""
+    linked = world / "projects" / "app" / ".git" / "worktrees"
+    (linked / "app-wt").rename(linked / name)
+    (world / "projects" / "app-wt" / ".git").write_bytes(f"gitdir: {(linked / name).as_posix()}\n".encode())
+    assert (scans.logs(), scans.logs()) == (1, 0)
+    (linked / name / "HEAD").write_bytes(_new(world / "projects" / "app").encode() + b"\n")
+    assert (scans.logs(), scans.logs()) == (1, 0)
+
+
+def test_a_new_store_version_drops_what_was_kept(world, scans, monkeypatch):
+    monkeypatch.setattr(git_days, "_STORE_VERSION", git_days._STORE_VERSION + 1)
+    assert (scans.logs(), scans.logs()) == (2, 0)
+
+
+def test_a_reftable_store_is_remembered_and_read_after_a_change(world, scans):
+    app = world / "projects" / "app"
+    _g(app, "worktree", "remove", "--force", str(world / "projects" / "app-wt"))
+    try:
+        _g(app, "refs", "migrate", "--ref-format=reftable")
+    except subprocess.CalledProcessError:
+        pytest.skip("this git cannot migrate refs")
+    assert (scans.logs(), scans.logs()) == (1, 0)
+    _g(app, "worktree", "add", "-q", "--detach", str(world / "outside"))
+    assert (scans.logs(), scans.logs()) == (1, 0)
+    _g(world / "outside", "commit", "-q", "--allow-empty", "-m", "x")
+    assert (scans.logs(), scans.logs()) == (1, 0)
+
+
+@pytest.mark.parametrize("elsewhere", ["alternates", "include"])
+def test_a_store_that_depends_on_files_outside_it_is_read_every_time(world, scans, elsewhere):
+    app = world / "projects" / "app"
+    if elsewhere == "alternates":
+        (app / ".git" / "objects" / "info" / "alternates").write_bytes(
+            (world / "projects" / "demo_fn_tool" / ".git" / "objects").as_posix().encode() + b"\n")
+    else:
+        _g(app, "config", "include.path", str(world / "more"))
+    assert (scans.logs(), scans.logs()) == (1, 1)
+
+
+@pytest.mark.skipif(not _posix_unreadable_ok(), reason="needs POSIX permissions, not as root")
+@pytest.mark.parametrize("name", ["refs/heads", "refs/heads/main", "packed-refs", "worktrees",
+                                  "worktrees/app-wt/HEAD", "objects/pack"])
+def test_refs_that_cannot_be_read_are_left_to_git(world, scans, name):
+    path = world / "projects" / "app" / ".git" / name
+    if name == "packed-refs":
+        path.write_text("")
+    mode = path.stat().st_mode
+    path.chmod(0)
+    try:
+        for _ in range(2):
+            scans.logs()                                        # as a full scan, without a crash
+            assert "rev-parse" in scans.calls and len(scans.kept) == 1
+    finally:
+        path.chmod(mode)
+    assert scans.logs() == 1 and len(scans.kept) == 2
+
+
+def test_a_failed_read_is_not_remembered_and_a_repaired_store_counts_again(world, scans):
+    app = world / "projects" / "app"
+    sha = _new(app, "main")
+    loose = app / ".git" / "objects" / sha[:2] / sha[2:]
+    ref = app / ".git" / "refs" / "heads" / "late"
+    held = world / "held"
+    shutil.move(loose, held)
+    ref.write_bytes(sha.encode() + b"\n")       # as in a half-finished copy: the ref came first
+    assert (scans.logs(), scans.logs()) == (1, 1)
+    loose.parent.mkdir(exist_ok=True)
+    shutil.move(held, loose)
+    assert (scans.logs(), scans.logs()) == (1, 0)
+
+
+@pytest.mark.parametrize("warns", ["log", "worktree"])
+def test_a_warning_from_git_is_not_remembered(world, scans, monkeypatch, git_shim, warns):
+    if scans.cfg.git_days_remotes:
+        git_shim(f'case " $* " in *" {warns} "*) echo "warning: ignoring broken ref" >&2 ;; esac')
+    real = git_days._read_git
+
+    def warned(path, sub, *args):
+        r = real(path, sub, *args)
+        if sub == warns:
+            r.stderr = "warning: ignoring broken ref"
+        return r
+
+    monkeypatch.setattr(git_days, "_read_git", warned)
+    _g(world / "projects" / "app", "tag", "t")
+    assert (scans.logs(), scans.logs()) == (1, 1)
+
+
+def test_lost_packs_are_noticed_and_a_lost_loose_object_keeps_the_counted_commits(world, scans):
+    """The contract's choice: the refs still name the same commits, all counted when they were read."""
+    app = world / "projects" / "app"
+    sha = _g(app, "rev-parse", "main")
+    shutil.move(app / ".git" / "objects" / sha[:2] / sha[2:], world / "lost")
+    full, (found, _) = git_days.scan_all(scans.cfg, TZ), scans.scan()
+    assert (full.stores, full.failed) == (2, 1) and (found.stores, found.failed) == (2, 0)
+    tool = world / "projects" / "demo_fn_tool"
+    _g(tool, "gc", "-q")
+    assert scans.scan()[0].failed == 0
+    for pack in list((tool / ".git" / "objects" / "pack").glob("*.pack")):
+        shutil.move(pack, world / pack.name)
+    assert scans.scan()[0].failed == 1
+
+
+def test_moved_deleted_and_damaged_clones_match_a_full_scan(world, scans):
+    projects = world / "projects"
+    (projects / "app" / "sub" / ".git").mkdir(parents=True)     # git looks further up: the same store
+    assert scans.logs() == 0
+    (projects / "app" / "sub" / ".git" / "HEAD").write_text("junk")
+    assert scans.logs() == 0
+    shutil.move(projects / "demo_fn_tool", projects / "other")  # the name no longer matches the rule
+    assert (scans.logs(), scans.logs()) == (1, 0)
+    (projects / "app-wt" / ".git").unlink()      # git hides it on Windows, where a hidden file cannot be overwritten
+    (projects / "app-wt" / ".git").write_text("gitdir: " + str(world / "nowhere"))
+    assert scans.logs() == 0
+    outside = world / "outside"
+    _repo(outside, [(ME, "2026-11-05T10:00:00+00:00")])
+    _g(outside, "worktree", "add", "-q", "--detach", str(projects / "linked"))
+    assert (scans.logs(), scans.logs()) == (1, 0)
+    shutil.rmtree(outside / ".git" / "worktrees")               # its only way in is gone
+    assert scans.logs() == 0
+    shutil.move(projects / "other", world / "elsewhere")
+    assert scans.logs() == 0 and len(scans.kept) == 1
+
+
+def test_the_last_level_is_looked_up_not_listed(world, monkeypatch):
+    last = world / "projects" / "1" / "2" / "3" / "4" / "5"
+    _repo(last / "clone", [(ME, "2026-11-05T10:00:00+00:00")])
+    _repo(last / "clone" / "too-deep", [(ME, "2026-11-05T11:00:00+00:00")])
+    (last / "plain").mkdir()
+    blocked = [last / "no-list", last / "no-enter", last / "neither"] if _posix_unreadable_ok() else []
+    for folder, mode in zip(blocked, (0o300, 0o400, 0)):
+        folder.mkdir()
+        folder.chmod(mode)
+    listed, real = [], os.scandir
+    monkeypatch.setattr(os, "scandir", lambda path: listed.append(Path(path).name) or real(path))
+    try:
+        found = git_days.scan_all(_cfg(world), TZ)
+    finally:
+        for folder in blocked:
+            folder.chmod(0o755)
+    assert found.stores == 3 and found.failed == (2 if blocked else 0)      # 0o400 lists: empty
+    assert git_days.day_counts(found.commits, date(2026, 11, 5), date(2026, 11, 5)) == \
+        {date(2026, 11, 5): 1}
+    assert "clone" in listed and "too-deep" not in listed
+    assert ("plain" in listed) is (sys.platform == "win32")
+
+
+def _run(cfg: Config, monkeypatch, *, days: int = 0, **kw) -> dict:
+    with _fake_psycopg(_stored_rows(monkeypatch, {})):
+        return git_days.run(cfg, **{"dry_run": False, "now": NOW + timedelta(days=days), "tz": TZ, **kw})
+
+
+def test_the_next_run_starts_no_git_and_stores_nothing_raw(world, monkeypatch):
+    cfg, path = _cfg(world), world / "git-days-sources.json"
+    first = _run(cfg, monkeypatch)
+    text = path.read_text()
+    assert len(json.loads(text)["stores"]) == 2
+    sha = _g(world / "projects" / "app", "rev-parse", "HEAD")
+    for raw in (ME, SHARED, "app", "demo", "projects", sha):
+        assert raw not in text
+    calls: list = []
+    real = git_days._read_git
+    monkeypatch.setattr(git_days, "_read_git", lambda *a: calls.append(a[1]) or real(*a))
+    assert _run(cfg, monkeypatch) == first and calls == []
+    # the commit of 11-06 was too late for the first run and must not be lost to the second
+    later = _run(cfg, monkeypatch, days=1)
+    assert later["days"][date(2026, 11, 6)] == 1 and not later["partial"] and calls == []
+    before = path.read_bytes()
+    assert _run(cfg, monkeypatch, dry_run=True)["days"] == first["days"] and calls == []
+    _g(world / "projects" / "app", "commit", "-q", "--allow-empty", "-m", "x",
+       when="2026-11-05T10:00:00+00:00")
+    assert _run(cfg, monkeypatch, dry_run=True)["days"][date(2026, 11, 5)] == 1
+    assert path.read_bytes() == before
+    calls.clear()
+    _run(cfg, monkeypatch, allow_lower=True)
+    assert calls.count("log") == 2                      # a deliberate reset reads everything
+
+
+def test_a_refused_dry_run_still_shows_the_days_it_found(world, monkeypatch):
+    state = load_state()
+    git_days.collector_wm(state, git_days.NAME)["stores"] = [100]
+    save_state(state, [git_days.NAME])
+    report = _run(_cfg(world), monkeypatch, dry_run=True)
+    assert report["refused"] and report["days"] == EXPECTED
+
+
+def test_a_local_commit_kept_from_last_time_and_read_remotely_counts_once(world, monkeypatch):
+    cfg = _cfg(world, git_days_remotes=(("office", ("~/projects",)),))
+    sha = _g(world / "projects" / "app", "rev-list", "--max-parents=0", "HEAD")
+    monkeypatch.setattr(git_days, "_scan_remote", lambda i, h, r, c, t, f: (
+        setattr(f, "stores", 1), f.commits.update({sha: date(2026, 11, 2)})))
+    first = _run(cfg, monkeypatch)
+    assert first["days"] == EXPECTED and _run(cfg, monkeypatch) == first
+
+
+@pytest.fixture
+def remote_scans(world, monkeypatch):
+    if sys.platform == "win32":
+        pytest.skip("the remote script is POSIX sh")
+    s = _Scans(world, monkeypatch, remote=True)
+    assert s.logs() == 2 and s.logs() == 0 and s.calls == []
+    return s
+
+
+def test_odd_remote_paths_are_sent_back_exactly(world, remote_scans):
+    names = ["with space", "it's $HOME `x`", "a*b[c]?", "back\\slash", "-n", "cr\rhere", "caf\u00e9"]
+    if sys.platform == "linux":
+        names.append(os.fsdecode(b"\xff\xfe"))       # macOS allows UTF-8 names only
+    for n, name in enumerate(names):
+        _repo(world / "projects" / name / "r", [(ME, f"2026-11-05T{10 + n}:00:00+00:00")])
+    heads = [str(world / "projects" / name / "r" / ".git" / "HEAD") for name in names]
+    listed = subprocess.run(["cksum", *heads], capture_output=True, check=True).stdout.split(b"\n")
+    # uutils cksum (Ubuntu 26.04) rewrites a backslash, a CR and bad UTF-8: git reads those every time
+    again = sum(not any(line.endswith(b" " + os.fsencode(head)) for line in listed) for head in heads)
+    assert again in (0, 3)
+    assert (remote_scans.logs(), remote_scans.logs()) == (len(names), again)
+    assert len(remote_scans.kept) == 2 + len(names) - again
+    found = git_days.scan_all(remote_scans.cfg, TZ)
+    assert (found.stores, found.failed) == (2 + len(names), 0)
+    assert found.commits == git_days.scan_all(_cfg(world), TZ).commits
+    _g(world / "projects" / names[1] / "r", "tag", "t")
+    assert (remote_scans.logs(), remote_scans.logs()) == (1 + again, again)
+
+
+@pytest.mark.parametrize("answer", ["exit 255", "cut off", "silence"])
+def test_a_lost_second_call_counts_nothing_and_forgets_nothing(
+        world, remote_scans, monkeypatch, answer):
+    _g(world / "projects" / "app", "tag", "t", _new(world / "projects" / "app"))
+    kept, real, hosts, clock = remote_scans.kept, subprocess.run, [], [1000.0]
+
+    def drop(argv, **kw):
+        r = real(argv, **kw)
+        if b"\ngits()" not in kw["input"]:
+            clock[0] += 300             # what the first call took
+            return r
+        hosts.append(kw["timeout"])
+        if answer == "silence":
+            raise subprocess.TimeoutExpired(argv, kw["timeout"])
+        return _Proc(255, r.stdout[:-40] if answer == "cut off" else b"")
+
+    with monkeypatch.context() as m:
+        m.setattr(git_days.subprocess, "run", drop)
+        m.setattr(git_days, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+        found, commits = remote_scans.scan()
+    assert (found.stores, found.failed, found.commits, commits) == (0, 1, {}, {})
+    assert remote_scans.kept == kept
+    assert hosts == [git_days.REMOTE_TIMEOUT_S - 300]       # both calls share one limit
+    assert (remote_scans.logs(), remote_scans.logs()) == (1, 0)
+
+
+def test_a_remote_git_that_dies_without_a_word_is_not_remembered(world, remote_scans, git_shim):
+    killed = world / "killed"
+    git_shim(f'case " $* " in *"/app"*" log "*) [ ! -e "{killed}" ] || '
+             '{ "$real" "$@" | head -n 1; exit 137; } ;; esac')
+    _g(world / "projects" / "app", "tag", "t", _new(world / "projects" / "app"))
+    killed.touch()
+    assert remote_scans.logs() == 1 and len(remote_scans.kept) == 1
+    killed.unlink()
+    assert (remote_scans.logs(), remote_scans.logs()) == (1, 0)
+
+
+def test_a_broken_remote_clone_does_not_make_git_read_its_neighbour_again(world, remote_scans):
+    clones = [world / "projects" / name for name in ("app", "demo_fn_tool")]
+    for broken, other in (clones, clones[::-1]):        # find lists them in any order
+        config = broken / ".git" / "config"
+        good = config.read_bytes()
+        config.write_bytes(b"[broken\n")
+        _g(other, "tag", "t")
+        assert (remote_scans.logs(), remote_scans.logs()) == (1, 0)
+        config.write_bytes(good)
+        assert remote_scans.logs() == 1
+
+
+@pytest.mark.parametrize("tool", ["cksum", "grep", "find"])
+def test_an_unfinished_remote_checksum_leaves_the_store_to_git(world, remote_scans, monkeypatch, tool):
+    shim = world / "tools"
+    shim.mkdir()
+    # works, but fails for the one clone, as when it was killed half way
+    (shim / tool).write_text(f"#!/bin/sh\n{shutil.which(tool)} \"$@\"; rc=$?\n"
+                             'case "$*" in *-maxdepth*) ;; *demo_fn_tool*) exit 137 ;; esac\nexit $rc\n')
+    (shim / tool).chmod(0o755)
+    monkeypatch.setenv("PATH", f"{shim}{os.pathsep}{os.environ['PATH']}")
+    assert (remote_scans.logs(), remote_scans.logs()) == (1, 1) and len(remote_scans.kept) == 1
+
+
+def test_more_refs_and_worktrees_than_one_group_of_paths(world, remote_scans):
+    app = world / "projects" / "app"
+    linked = app / ".git" / "worktrees"
+    for n in range(100):                # as `git worktree add` leaves them, but much faster
+        (linked / f"w{n}").mkdir()
+        for name in ("HEAD", "gitdir", "commondir"):
+            shutil.copy(linked / "app-wt" / name, linked / f"w{n}")
+    assert remote_scans.logs() == 1
+    (linked / "w7" / "HEAD").write_text(_new(app) + "\n")
+    assert (remote_scans.logs(), remote_scans.logs()) == (1, 0)
+
+
+def test_an_old_remote_git_is_refused_even_when_nothing_changed(
+        world, remote_scans, git_shim, capsys):
+    git_shim('[ "$1" != version ] || { echo "git version 2.30.9"; exit 0; }')
+    kept = remote_scans.kept
+    found, commits = remote_scans.scan()
+    assert (found.stores, found.failed, commits) == (0, 1, {}) and remote_scans.kept == kept
+    assert "older than 2.31" in capsys.readouterr().err
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the remote script is POSIX sh")
+def test_a_remote_keeps_its_stores_while_it_is_skipped_or_down(world, monkeypatch, capfd):
+    path = world / "git-days-sources.json"
+    cfg = _cfg(world, git_days_roots=(), git_days_remotes=(("vm-one", (str(world / "projects"),)),))
+    scripts: list = []
+    real, up = git_days._ask, ["sh", "-s"]
+    monkeypatch.setattr(git_days, "_ask", lambda *a: scripts.append(a[2]) or real(*a))
+    monkeypatch.setattr(git_days, "_ssh_argv", lambda host: up)
+
+    def kept() -> dict:
+        (stores,), text = json.loads(path.read_text())["remote_stores"].values(), path.read_text()
+        for raw in (ME, SHARED, "app", "demo", "projects", "vm-one"):
+            assert raw not in text
+        return stores
+
+    first = _run(cfg, monkeypatch)
+    stores = kept()
+    assert len(stores) == 2 and len(scripts) == 2
+    assert _run(cfg, monkeypatch) == first and len(scripts) == 3        # no second call
+    assert _run(cfg, monkeypatch, local_only=True)["partial"] and len(scripts) == 3
+    assert kept() == stores
+    up[:] = ["sh", "-c", "exit 255"]
+    assert _run(cfg, monkeypatch)["partial"] and kept() == stores and len(scripts) == 4
+    up[:] = ["sh", "-s"]
+    assert _run(cfg, monkeypatch) == first and len(scripts) == 5
+    _run(cfg, monkeypatch, allow_lower=True)
+    assert len(scripts) == 7 and kept() == stores       # a deliberate reset reads everything
+    assert _run(_cfg(world), monkeypatch) and json.loads(path.read_text())["remote_stores"] == {}
+    assert str(world) not in capfd.readouterr().err
+
+
+def test_a_remote_store_without_all_its_checksums_is_left_to_git():
+    listed = ["motd", "\x01/p/a/.git", "\x04/p/a/.git", "\x05 x.pack", "1 5 /p/a/.git/HEAD",
+              "2 41 /p/a/.git/refs/heads/main"]
+    gits, states = git_days._listed(listed)
+    assert gits == [("/p/a/.git", "/p/a/.git")] and states["/p/a/.git"]
+    assert git_days._listed([*listed[:4], listed[5], listed[4], listed[4]])[1] == states   # any order
+    assert git_days._listed(listed[:4] + listed[5:])[1] == {"/p/a/.git": None}
+    assert git_days._listed([*listed, "/p/a/.git/refs/heads/pipe"])[1] == {"/p/a/.git": None}
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the remote script is POSIX sh")
+def test_two_hosts_with_the_same_paths_do_not_share_stores(world, monkeypatch):
+    monkeypatch.setattr(git_days, "_ssh_argv", lambda host: ["sh", "-s"])
+    root = (str(world / "projects"),)
+    _run(_cfg(world, git_days_remotes=(("one", root), ("two", root))), monkeypatch)
+    kept = json.loads((world / "git-days-sources.json").read_text())
+    one, two = kept["remote_stores"].values()
+    assert (len(one), len(two)) == (2, 2)
+    assert not one.keys() & two.keys() and not kept["stores"].keys() & (one.keys() | two.keys())
+
+
+@pytest.mark.parametrize("kind", ["symlink", "fifo"])
+def test_a_remote_ref_that_is_no_regular_file_leaves_the_store_to_git(world, remote_scans, kind):
+    app = world / "projects" / "app"
+    ref = app / ".git" / "refs" / "heads" / "odd"
+    if kind == "fifo":
+        os.mkfifo(ref)                  # a checksum of it would wait for ever
+    else:
+        (world / "elsewhere").write_text(_new(app) + "\n")
+        ref.symlink_to(world / "elsewhere")
+    assert remote_scans.logs() == 1 and len(remote_scans.kept) == 1
+    if kind == "symlink":
+        (world / "elsewhere").write_text(_new(app) + "\n")
+    assert remote_scans.logs() == 1
+    ref.unlink()
+    assert (remote_scans.logs(), remote_scans.logs()) == (1, 0)
