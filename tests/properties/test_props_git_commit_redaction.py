@@ -412,6 +412,7 @@ _REDACT_UNITS = [
     "sk-",
     "eyJ",
     "eyJa.",
+    "-eyJa",
     "eyJa.b",
     "ghp_",
     "xoxb-",

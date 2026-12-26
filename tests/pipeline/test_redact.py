@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import random
+import re
 import time
 
 from agent_usage_tracker.redact import PATTERNS
 from agent_usage_tracker.redact import clean_text
+from agent_usage_tracker.redact import redact
 
 
 def test_redaction_each_pattern() -> None:
@@ -48,7 +51,8 @@ def test_redaction_each_pattern() -> None:
 def test_redaction_stays_fast_on_long_runs() -> None:
     # was cubic on a word run (a pasted base64 blob hung the scan) and quadratic on dotted text
     start = time.monotonic()
-    for run in ("a" * 200_000, "a." * 100_000, "a-" * 100_000):
+    # and on many token starts in one run
+    for run in ("a" * 200_000, "a." * 100_000, "a-" * 100_000, "-eyJa" * 80_000, "eyJ-" * 100_000):
         clean_text(run)
     assert time.monotonic() - start < 10
 
@@ -79,9 +83,9 @@ def test_literal_free_text_skips_regexes_that_cannot_match(monkeypatch) -> None:
         def __init__(self, name, pattern):
             self.name, self.pattern = name, pattern
 
-        def sub(self, replacement, text):
+        def __getattr__(self, method):
             visited.append(self.name)
-            return self.pattern.sub(replacement, text)
+            return getattr(self.pattern, method)
 
     monkeypatch.setattr(policy, "PATTERNS", tuple(
         (name, Traced(name, pattern), replacement)
@@ -121,3 +125,58 @@ def test_quoted_values_stay_fast() -> None:
                 'password=" ' * 50_000):
         clean_text(run)
     assert time.monotonic() - start < 10
+
+
+_WORDS = ("password", "passwd", "pwd", "secret", "token", "apikey", "api_key", "api-key", "accesskey",
+          "access_key", "access-key", "authorization", "cookie", "bearer")
+_PLAIN_JWT = re.compile(r"\beyJ[\w-]+\.[\w-]+\.[\w-]+")
+
+
+def _plain(text: str) -> str:
+    """The rule without any shortcut: every pattern, in order, tried from every character."""
+    for name, pattern, replacement in PATTERNS:
+        text = (_PLAIN_JWT.sub("[redacted]", text) if name == "jwt"
+                else pattern.sub(replacement, text))
+    return text
+
+
+def test_every_letter_that_ignorecase_accepts_is_still_redacted() -> None:
+    every = "".join(map(chr, range(0x110000)))
+    letters = {c: re.findall(c, every, re.I) for c in set("".join(_WORDS)) - set("_-")}
+    assert "\u0130" in letters["i"] and "\u017f" in letters["s"] and "\u212a" in letters["k"]
+    for word in _WORDS:
+        for i, plain in enumerate(word):
+            for letter in letters.get(plain, ()):
+                odd = word[:i] + letter + word[i + 1:]
+                forms = {"bearer": (f"x {odd} hunter2 z",),
+                         "authorization": (f'{{"{odd}": "hunter2"}}',),
+                         "cookie": (f'{{"{odd}": "hunter2"}}',)}.get(
+                             word, (f"x{odd} = hunter2 z", f'{{"{odd}" : "hunter2"}}'))
+                for text in forms:
+                    out = redact(text)
+                    assert "hunter2" not in out and out == _plain(text), ascii(text)
+
+
+def test_lowering_moves_no_character() -> None:
+    # redact() uses offsets in text.lower() as offsets in the text
+    assert [c for c in map(chr, range(0x110000)) if len(c.lower()) != 1] == ["\u0130"]
+
+
+def test_the_shortcuts_redact_exactly_what_the_plain_patterns_do() -> None:
+    parts = (*_WORDS, *_WORDS, "=", ":", "=", " ", " ", "\n", '"', '"', "'", "\\", "@", "@", "@a.b",
+             "a@b.co", ".", "+", "-", "_", "/", "://u:p@h", "a" * 63, "a" * 65, "eyJ", "eyJa", "-eyJ",
+             ".b.c", "ghp_", "gho_" + "a" * 20, "sk-" + "q" * 18, "\u0130", "\u0131", "\u017f", "\u212a",
+             "\u03a3", "\u00e9", "\ud800", "\U0001f600", "a", "0")
+    rng = random.Random(5)
+    for _ in range(20_000):
+        text = "".join(rng.choices(parts, k=rng.randint(1, 14)))
+        if rng.random() < 0.3:
+            text = "".join(c.upper() if rng.random() < 0.3 else c for c in text)
+        assert redact(text) == _plain(text), ascii(text)
+
+
+def test_a_token_after_a_dash_keeps_what_stands_before_it() -> None:
+    token = "eyJ" + "hbGci.eyJ" + "zdWIi.c2ln"
+    assert redact(f"id-x-{token} end") == "id-x-[redacted] end"
+    assert redact(f"id_{token} end") == f"id_{token} end"
+    assert redact(f"-eyJa.b {token}") == "-eyJa.b [redacted]"
