@@ -175,6 +175,15 @@ def test_the_shortcuts_redact_exactly_what_the_plain_patterns_do() -> None:
         assert redact(text) == _plain(text), ascii(text)
 
 
+def test_every_token_prefix_is_redacted() -> None:
+    # a prefix missing from _REQUIRED_LITERALS would skip the pattern and leak the token
+    for prefix in ("sk-", "github_pat_", "ghp_", "gho_", "ghu_", "ghs_", "ghr_",
+                   "xoxa-", "xoxb-", "xoxp-", "xoxr-", "xoxs-"):
+        assert redact(f"x {prefix}" + "a" * 20 + " y") == "x [redacted] y"
+    for prefix in ("AKIA", "ASIA"):
+        assert redact(f"x {prefix}" + "A" * 16 + " y") == "x [redacted] y"
+
+
 def test_a_token_after_a_dash_keeps_what_stands_before_it() -> None:
     token = "eyJ" + "hbGci.eyJ" + "zdWIi.c2ln"
     assert redact(f"id-x-{token} end") == "id-x-[redacted] end"

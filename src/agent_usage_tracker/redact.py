@@ -87,7 +87,8 @@ def _sub_words(words: tuple[str, ...], pattern: re.Pattern[str], repl: str, text
     out, done = [], 0
     for start in sorted(starts):
         if start >= done and (match := pattern.match(text, start)):
-            out += [text[done:start], match.expand(repl)]
+            # not match.expand(): Python 3.11 parses the template again on each call
+            out += [text[done:start], pattern.sub(repl, match[0], count=1)]
             done = match.end()
     return "".join(out) + text[done:]
 
