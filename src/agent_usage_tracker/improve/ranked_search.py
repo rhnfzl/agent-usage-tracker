@@ -20,6 +20,8 @@ DEFAULT_SEARCH_MODE: SearchMode = "auto"
 
 MAX_EVENTS = 50_000
 MAX_BYTES = 64 * 1024 * 1024
+TOO_LARGE = ("evidence: ranked scope exceeds 50,000 events or 64 MiB; narrow "
+             "the filters or use exact search")
 _ORDER = "ORDER BY instr(lower(body), lower(?)) > 0 DESC, bm25(events), rowid"
 
 
@@ -51,11 +53,16 @@ class _Index:
         self.scope = scope
         self.semantic: SemanticIndex | None = None
         self.semantic_failure: str | None = None
+        self.word_failure: str | None = None
         self.files: dict[Path, _FileStamp | None] = {}
         self.db = sqlite3.connect(":memory:", check_same_thread=False)
         self.close = finalize(self, self.db.close)
         try:
             self.count = self._load(candidates(self._observe))
+        except WordSearchUnavailable as exc:
+            # Keep the refusal with its file stamps, so the next query does not repeat the work.
+            self.word_failure = str(exc)
+            self.close()
         except BaseException:
             self.close()
             raise
@@ -80,18 +87,20 @@ class _Index:
             if "no such module: fts5" not in str(exc):
                 raise
             raise WordSearchUnavailable("evidence: SQLite FTS5 is unavailable; use exact search") from exc
-        count = size = 0
+        # Collect before indexing: a scope over the limit would only throw the index away.
+        # Encoded text bounds the memory: one emoji makes Python use four bytes per character.
+        rows: list[tuple[bytes, bytes]] = []
+        size = 0
+        for candidate in candidates:
+            body = candidate.pop("text").encode("utf-8")
+            hit = json.dumps(candidate, ensure_ascii=False).encode("utf-8")
+            size += len(body) + len(hit)
+            if len(rows) >= MAX_EVENTS or size > MAX_BYTES:
+                raise WordSearchUnavailable(TOO_LARGE)
+            rows.append((body, hit))
         with db:
-            for candidate in candidates:
-                body = candidate.pop("text")
-                hit = json.dumps(candidate, ensure_ascii=False)
-                count += 1
-                size += len(body.encode("utf-8")) + len(hit.encode("utf-8"))
-                if count > MAX_EVENTS or size > MAX_BYTES:
-                    raise WordSearchUnavailable("evidence: ranked scope exceeds 50,000 events or 64 MiB; narrow "
-                                   "the filters or use exact search")
-                db.execute("INSERT INTO events VALUES (?, ?)", (body, hit))
-        return count
+            db.executemany("INSERT INTO events VALUES (CAST(? AS TEXT), CAST(? AS TEXT))", rows)
+        return len(rows)
 
     def page(self, expression: str, query: str, offset: int,
              limit: int) -> tuple[list[dict[str, Any]], bool, int]:
@@ -192,6 +201,8 @@ class RankedSearch:
                 self._index = None
             if self._index is None:
                 self._index = _Index(scope, candidates)
+            if self._index.word_failure:
+                raise WordSearchUnavailable(self._index.word_failure)
             if embedder is not None:
                 if self._index.semantic_failure:
                     raise SemanticUnavailable(self._index.semantic_failure)

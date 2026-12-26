@@ -1,4 +1,5 @@
 import json
+import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import Mock
 
@@ -6,6 +7,7 @@ import pytest
 
 from agent_usage_tracker.cli import main
 from agent_usage_tracker.config import AutError
+from agent_usage_tracker.improve import access, ranked_search
 from agent_usage_tracker.improve.access import Evidence
 from agent_usage_tracker.improve.semantic_search import SemanticUnavailable
 from agent_usage_tracker.improve.store import Store
@@ -257,3 +259,114 @@ def test_auto_exposes_hybrid_and_retains_lexical_fallback_on_continuation(tmp_pa
     assert [hit["event_id"] for hit in page["items"]] == ["reordered"]
     with pytest.raises(SemanticUnavailable, match="unavailable"):
         reader.search("literal marker", mode="hybrid")
+
+
+def _oversize(tmp_path, monkeypatch, *, count_first):
+    """Two sessions of three events each, with a ranked limit of four events."""
+    monkeypatch.setattr(ranked_search, "MAX_EVENTS", 4)
+    monkeypatch.setattr(access, "MAX_EVENTS", 4)
+    monkeypatch.setattr(access, "COUNT_FIRST_BYTES", 0 if count_first else 1 << 40)
+    store = Store(tmp_path / "private")
+    sessions = [store.put("sessions", {"agent": agent, "coverage": {}, "events": [
+        {"id": f"{agent}{i}", "kind": kind, "text": f"cache {agent} {i} password=fixtureonly"}
+        for i, kind in enumerate(("call", "result", "result"))]}) for agent in ("codex", "pi")]
+    return store, sessions, store.put("audits", {"session_ids": sessions, "coverage": {}})
+
+
+@pytest.mark.parametrize("content, count_first", [("redacted", True), ("redacted", False), ("full", False)])
+def test_oversize_scope_is_refused_once_and_only_for_that_scope(tmp_path, monkeypatch, content, count_first):
+    store, sessions, audit = _oversize(tmp_path, monkeypatch, count_first=count_first)
+    reader = Evidence(content, store, audit)
+    read = Mock(wraps=reader._read)
+    monkeypatch.setattr(reader, "_read", read)
+
+    for mode, grouped in (("ranked", False), ("sessions", False), ("ranked", True), ("auto", True)):
+        with pytest.raises(ranked_search.WordSearchUnavailable) as refused:
+            reader.search("cache", mode=mode, group_by_session=grouped)
+        assert str(refused.value) == ranked_search.TOO_LARGE
+    assert read.call_count == 2  # One look at both sessions serves all four refusals.
+
+    exact = reader.search("cache", mode="exact")
+    automatic = reader.search("cache")
+    assert automatic == {**exact, "search_mode": "exact", "fallback_reason": ranked_search.TOO_LARGE}
+    assert len(automatic["items"]) == 6
+
+    # Another filter builds its own index and is not refused by the remembered answer.
+    assert reader.search("cache", mode="ranked", kind="result")["indexed_events"] == 4
+    assert reader.search("cache", mode="ranked", session_id=sessions[1])["indexed_events"] == 3
+    with pytest.raises(ranked_search.WordSearchUnavailable):
+        reader.search("cache", mode="ranked")
+
+
+def test_oversize_scope_is_refused_before_redaction_and_indexing(tmp_path, monkeypatch):
+    store, _, audit = _oversize(tmp_path, monkeypatch, count_first=True)
+    redact = Mock(wraps=access.redact)
+    monkeypatch.setattr(access, "redact", redact)
+    with pytest.raises(ranked_search.WordSearchUnavailable):
+        Evidence("redacted", store, audit).search("cache", mode="ranked")
+    assert redact.call_count == 0
+
+    statements = []
+    connect = sqlite3.connect
+
+    def traced(*args, **kwargs):
+        db = connect(*args, **kwargs)
+        db.set_trace_callback(statements.append)
+        return db
+
+    monkeypatch.setattr(ranked_search.sqlite3, "connect", traced)
+    with pytest.raises(ranked_search.WordSearchUnavailable):
+        Evidence("full", store, audit).search("cache", mode="ranked")
+    assert statements and not any("INSERT INTO events" in text for text in statements)
+
+
+def test_byte_limit_counts_encoded_text(tmp_path, monkeypatch):
+    store = Store(tmp_path / "private")
+    session = store.put("sessions", {"agent": "codex", "coverage": {}, "events": [
+        {"id": "note", "kind": "reply", "text": "caf\u00e9 \U0001f600 cache"}]})
+    audit = store.put("audits", {"session_ids": [session], "coverage": {}})
+    found, = Evidence("full", store, audit).search("cache", mode="ranked")["items"]
+    assert found["preview"] == "caf\u00e9 \U0001f600 cache"
+    hit = {key: value for key, value in found.items() if key != "preview"}
+    size = len("caf\u00e9 \U0001f600 cache".encode()) + len(json.dumps(hit, ensure_ascii=False).encode())
+    monkeypatch.setattr(ranked_search, "MAX_BYTES", size)
+    assert Evidence("full", store, audit).search("cache", mode="ranked")["items"] == [found]
+    monkeypatch.setattr(ranked_search, "MAX_BYTES", size - 1)
+    with pytest.raises(ranked_search.WordSearchUnavailable):
+        Evidence("full", store, audit).search("cache", mode="ranked")
+
+
+def test_refusal_is_dropped_when_a_session_file_changes_and_other_errors_are_not_kept(tmp_path, monkeypatch):
+    store, sessions, audit = _oversize(tmp_path, monkeypatch, count_first=True)
+    reader = Evidence("redacted", store, audit)
+    with pytest.raises(ranked_search.WordSearchUnavailable):
+        reader.search("cache", mode="ranked")
+    path = store.path("sessions", sessions[1])
+    original = path.read_bytes()
+    path.write_bytes(b"{}\n")
+    for mode in ("ranked", "auto"):
+        with pytest.raises(AutError, match="private record changed"):
+            reader.search("cache", mode=mode)
+    path.write_bytes(original)
+    with pytest.raises(ranked_search.WordSearchUnavailable):
+        reader.search("cache", mode="ranked")
+
+
+def test_argument_path_search_is_not_refused_by_the_early_count(tmp_path, monkeypatch):
+    store, _, audit = _oversize(tmp_path, monkeypatch, count_first=True)
+    monkeypatch.setattr(access, "MAX_EVENTS", 0)
+    result = Evidence("redacted", store, audit).search("cache", mode="ranked", argument_path="/cmd")
+    assert (result["items"], result["indexed_events"]) == ([], 0)
+
+
+def test_oversize_bundle_is_refused_like_its_audit(tmp_path, monkeypatch):
+    store, sessions, audit = _oversize(tmp_path, monkeypatch, count_first=False)
+    target = tmp_path / "bundle.json"
+    Evidence("full", store, audit).export(target, sessions)
+    redact = Mock(wraps=access.redact)
+    reader = Evidence("redacted", bundle=target)
+    monkeypatch.setattr(access, "redact", redact)
+    with pytest.raises(ranked_search.WordSearchUnavailable):
+        reader.search("cache", mode="ranked")
+    assert redact.call_count == 0
+    assert reader.search("cache")["fallback_reason"] == ranked_search.TOO_LARGE

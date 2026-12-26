@@ -8,6 +8,7 @@ import re
 import tempfile
 from collections import Counter
 from collections.abc import Callable, Iterator, Mapping
+from contextlib import suppress
 from itertools import islice, zip_longest
 from pathlib import Path
 from typing import Any, Literal
@@ -16,7 +17,8 @@ from ..config import AutError
 from ..event import parse_ts
 from ..redact import redact
 from .evidence import event_links
-from .ranked_search import DEFAULT_SEARCH_MODE, RankedSearch, SearchMode, WordSearchUnavailable, words
+from .ranked_search import (DEFAULT_SEARCH_MODE, MAX_EVENTS, TOO_LARGE, RankedSearch, SearchMode,
+                            WordSearchUnavailable, words)
 from .semantic_search import Embedder, SemanticUnavailable
 from .setup_git import COMMIT_ID
 from .store import Store, canonical, digest
@@ -30,6 +32,9 @@ PAGE_SIZE = 100
 READ_OPERATIONS = ("describe", "list_sessions", "search", "session", "event", "context",
                    "compare", "commits", "case", "ordinary_work", "retries")
 SEARCH_BUDGET = 10_000
+# Snapshots hold about 1.5 KB per event, so fewer bytes than this rarely reach MAX_EVENTS.
+# A wrong guess costs time, never a different answer.
+COUNT_FIRST_BYTES = MAX_EVENTS * 1_000
 IDENTITY = re.compile(r"[a-f0-9]{64}")
 EVENT_METADATA = ("id", "kind", "status", "timestamp", "line", "byte_offset", "truncated")
 EVENT_KINDS = {"prompt", "call", "result", "reply", "boundary", "compaction", "tool_gap"}
@@ -133,6 +138,14 @@ class Evidence:
                      "text_source": "captured_full"}
                     if event["id"] in original else event for event in row["events"]]
         return output
+
+    def _snapshot_bytes(self, keys: list[str]) -> int:
+        assert self.store is not None
+        size = 0
+        with suppress(AutError, OSError):  # Reading the sessions reports a missing record.
+            for key in keys:
+                size += self.store.path("sessions", key).stat().st_size
+        return size
 
     def _summary(self, row: dict[str, Any]) -> dict[str, Any]:
         result = {key: row[key] for key in ("id", "agent", "related_sessions")}
@@ -346,6 +359,18 @@ class Evidence:
             return digest([scope, query, chosen, group_by_session, model])[:24]
 
         def entries(observe_file: Callable[[Path], None]) -> Iterator[dict[str, Any]]:
+            # Counting is far cheaper than redacting 50,000 events only to discard them.
+            # An argument path can drop events later, so its count is not known here.
+            if self.content == "redacted" and pointer is None and (
+                    self.bundled or self._snapshot_bytes(keys) > COUNT_FIRST_BYTES):
+                total = 0
+                with suppress(AutError):  # The full read below reports a damaged record.
+                    for _, _, row in sessions(0, with_text=False, observe_file=observe_file):
+                        total += sum(map(matches, row["events"]))
+                        if total > MAX_EVENTS:
+                            break
+                if total > MAX_EVENTS:
+                    raise WordSearchUnavailable(TOO_LARGE)
             for _, key, row in sessions(0, with_text=True, observe_file=observe_file):
                 for event in row["events"]:
                     if matches(event) and (candidate := hit(key, row, event)) is not None:
