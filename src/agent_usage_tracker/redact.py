@@ -65,6 +65,16 @@ def redact(text: str) -> str:
     return text
 
 
+def redacted_may_contain(text: str, needle: str) -> bool:
+    """False only when the case-folded redact(text) cannot contain the case-folded needle.
+
+    Redaction removes text and inserts nothing but _REDACTED, so a needle that is not in the
+    original must lie inside that marker or cross one of its brackets.
+    """
+    return (needle in text.casefold() or needle in _REDACTED
+            or _REDACTED[0] in needle or _REDACTED[-1] in needle)
+
+
 def clean_text(text: str) -> str:
     """Redacted, then cut to 300 characters."""
     return redact(text)[:_TEXT_MAX]
