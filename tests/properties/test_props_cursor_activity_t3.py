@@ -640,6 +640,7 @@ def test_time_row_id_does_not_depend_on_the_window_title(title_a, title_b):
     """310e118: the id hashed the title, so anyone could confirm a guessed title against it.
     The same interval of the same app has the same id whatever the title says."""
     cfg = _aw_cfg()
+    assume(not any(aw.denied(cfg, "code", title, {}) for title in (title_a, title_b)))  # gives no row
     [a] = _aw_rows(cfg, [_aw_event("code", title_a)])
     [b] = _aw_rows(cfg, [_aw_event("code", title_b)])
     assert a.event_id == b.event_id
