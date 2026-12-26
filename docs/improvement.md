@@ -864,6 +864,8 @@ No group refresh runs. Proposal age comes from its preparation journal date, or 
 The report shows open proposal titles, owner components, staged flags and shell-quoted decision commands.
 Coverage uses the latest saved audit and cached `coverage.json`, without scanning source logs or querying usage stores.
 Harness gaps require recorded usage events and no stored improvement session for that harness.
+The report checks the hash of every record it uses. For a harness gap it reads only the harness name of each session,
+so a damaged session that no figure depends on does not stop the report.
 Missing cached coverage remains unknown. The incomplete-evidence fraction uses newest current-version judgments in the current window.
 
 Loop cost shows model-call records, recorded load/inference seconds, diagnosis reports, labels and human decision events.

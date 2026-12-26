@@ -2,7 +2,9 @@
 
 import json
 import os
+from collections import Counter
 from datetime import date
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -289,3 +291,136 @@ def test_cli_existing_store_leaves_support_files_untouched(tmp_path, capsys):
     cli.main(["improve", "--root", str(store.root), "report-card", "--format", "json"])
     assert json.loads(capsys.readouterr().out)["days"] == 28
     assert [(p.read_bytes(), p.stat().st_mtime_ns) for p in support] == before
+
+
+@pytest.fixture
+def opened(monkeypatch):
+    """How often each record file is opened."""
+    count: Counter[tuple[str, str]] = Counter()
+    real = Path.open
+
+    def counted(path, *args, **kwargs):
+        if path.suffix == ".json":
+            count[path.parent.name, path.stem] += 1
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", counted)
+    return count
+
+
+def usage(tmp_path, *agents):
+    (tmp_path / "coverage.json").write_text(json.dumps({"collectors": [
+        {"collector": agent, "observation": {"usage_events": 1}} for agent in agents]}))
+
+
+def reread_store(tmp_path):
+    """Two adoptions, a group and labels: every reader of the report card goes over the records."""
+    store = Store(tmp_path / "store")
+    usage(tmp_path, "codex", "pi")
+    failed = [{"id": "p", "kind": "prompt", "text": SECRET, "timestamp": "2026-11-15T12:00:00Z"},
+              {"id": "c", "kind": "call", "tool": "Bash", "text": "make", "call_id": "1"},
+              {"id": "r", "kind": "result", "tool": "Bash", "text": "timed out", "call_id": "1",
+               "status": "error"}]
+    for name in ("one", "two"):
+        key = label_case(store, name, agent="codex", events=[{**e, "name": name} for e in failed])
+        judgment(store, key)
+        qualify.save(store, RUBRIC, key, "pass")
+    for day in ("2026-11-10", "2026-11-12"):
+        store.put("adoptions", {"title": day, "adopted_at": day, "signals": {"tool": "Bash"},
+                                "rubric_ids": [RUBRIC.id, "test_rubric"]})
+    return store
+
+
+def test_command_reads_each_record_once_and_changes_none(tmp_path, monkeypatch, opened):
+    store = reread_store(tmp_path)
+    expected = card.build(Store(store.root, read_only=True), today=date.today())
+    assert max(n for (kind, _), n in opened.items() if kind == "cases") > 1
+    kept = {}
+    real = card.build
+
+    def build(evidence, **kwargs):
+        result = real(evidence, **kwargs, today=date.today())
+        kept.update(evidence._kept)
+        return result
+
+    monkeypatch.setattr(card, "build", build)
+    opened.clear()
+    result = json.loads(card.write(store, format="json"))
+    for part in ("rubrics", "groups", "proposals", "adoptions", "coverage", "cost"):
+        assert result[part] == json.loads(json.dumps(expected[part]))
+    assert result["adoptions"][0]["tasks_after"] == 2
+    records = {key: n for key, n in opened.items() if len(key[1]) == 64}
+    assert {n for (kind, _), n in records.items() if kind != "sessions"} == {1}
+    # Each session gives its agent, then its task facts once for both adoptions.
+    assert max(n for (kind, _), n in records.items() if kind == "sessions") <= 3
+    assert len(kept) > 5 and all(digest(row) == key for (_, key), row in kept.items())
+    assert store._kept is None
+
+
+def test_overview_page_reads_each_record_once(tmp_path, monkeypatch, opened):
+    from argparse import Namespace
+
+    from agent_usage_tracker import overview_cli
+
+    store = reread_store(tmp_path)
+    monkeypatch.setenv("AUT_IMPROVE_ROOT", str(store.root))
+    monkeypatch.setattr(overview_cli, "build_summary", lambda *a, **kw: {"group_by": "agent"})
+    monkeypatch.setattr(overview_cli, "build_report", lambda cfg: {})
+    monkeypatch.setattr(overview_cli, "ledger_zone", lambda cfg: ZoneInfo("UTC"))
+    expected = card.to_html(card.build(Store(store.root), zone=ZoneInfo("UTC"))).encode()
+    pages = []
+
+    def serve(token, on_get, *args, **kwargs):
+        opened.clear()
+        pages.append(on_get("/improvement"))
+        assert {n for (kind, _), n in opened.items() if kind in {"cases", "judgments"}} == {1}
+        # A later click reads the store again.
+        store.path("cases", store.keys("cases")[0]).write_text("{}")
+        pages.append(on_get("/improvement"))
+
+    monkeypatch.setattr(overview_cli.local_page, "serve", serve)
+    overview_cli.run(None, Namespace(group_by="agent", period=None, since=None, until=None,
+                                     no_browser=True))
+    assert pages == [expected, b"<p>Private improvement evidence is unreadable.</p>"]
+
+
+def gaps(store):
+    return card.build(store, today=TODAY)["coverage"]["usage_without_evidence"]
+
+
+def test_evidence_gap_does_not_read_whole_sessions(tmp_path, monkeypatch, opened):
+    store = Store(tmp_path / "store")
+    for index in range(20):
+        put_case(store, "2026-11-20T03:00:00Z", str(index), agent=("codex", "t3")[index % 2])
+    whole = Counter()
+    real = Store.get
+    monkeypatch.setattr(Store, "get", lambda self, kind, key: whole.update([kind])
+                        or real(self, kind, key))
+    sessions = store.keys("sessions")
+    for agents, missing, most in ((("codex", "pi"), ["pi"], 1), (("pi",), ["pi"], 0),
+                                  (("codex", "t3"), [], 2), ((), [], 0)):
+        usage(tmp_path, *agents)
+        whole.clear()
+        assert gaps(store) == missing
+        assert whole["sessions"] == most
+    # The gap is still found when the agent is not the first field.
+    store.put("sessions", {"a": 1, "agent": "pi"})
+    usage(tmp_path, "pi")
+    assert gaps(store) == [] and len(sessions) == 20
+
+
+def test_only_sessions_the_report_relies_on_are_checked(tmp_path):
+    store = Store(tmp_path / "store")
+    put_case(store, "2026-11-20T03:00:00Z", "one", agent="codex")
+    path = store.path("sessions", store.keys("sessions")[0])
+    original = path.read_text()
+    usage(tmp_path, "pi")
+    path.write_text(original.replace("one", "two"))
+    assert gaps(store) == ["pi"]            # damaged, but not the evidence for any answer
+    usage(tmp_path, "codex")
+    with pytest.raises(AutError, match="changed"):
+        gaps(store)
+    path.write_text("damaged")
+    usage(tmp_path, "pi")
+    with pytest.raises(AutError, match="invalid"):
+        gaps(store)

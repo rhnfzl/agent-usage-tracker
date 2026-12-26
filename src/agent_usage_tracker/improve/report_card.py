@@ -73,9 +73,14 @@ def _coverage(store: Store, journal: list[dict[str, Any]], zone: tzinfo,
     audit = next((store.get("audits", row["audit_id"]) for row in reversed(journal)
                   if row.get("kind") == "audit"), None)
     saved = load_json_dict(coverage.report_path())
-    evidence = {store.get("sessions", key).get("agent") for key in store.keys("sessions")}
-    usage = {row["collector"] for row in saved.get("collectors", [])
-             if row.get("observation", {}).get("usage_events", 0)}
+    without_evidence = {row["collector"] for row in saved.get("collectors", [])
+                        if row.get("observation", {}).get("usage_events", 0)}
+    # One checked session proves an agent has evidence, so the other large sessions stay unread.
+    for key in store.keys("sessions") if without_evidence else []:
+        if store.session_agent(key) in without_evidence:
+            without_evidence.discard(store.get("sessions", key).get("agent"))
+            if not without_evidence:
+                break
     newest = {}
     for rubric in judge._rubrics():
         for row in qualify.judgments(store, rubric):
@@ -91,7 +96,7 @@ def _coverage(store: Store, journal: list[dict[str, Any]], zone: tzinfo,
             "coverage_available": bool(saved),
             "open_issues": len(saved.get("issues", [])) if saved else None,
             "usage_without_evidence": sorted(_enum(v, ("pi", "cursor", "cursor_api", "cursor_cli",
-                "codex", "claude_code", "t3")) for v in usage - evidence),
+                "codex", "claude_code", "t3")) for v in without_evidence),
             "judgments": len(selected),
             "incomplete_evidence": sum(r.get("reason") == "incomplete_evidence" for r in selected)}
 
@@ -116,7 +121,10 @@ def _cost(journal: list[dict[str, Any]], start: date, today: date,
 
 
 def _tasks(store: Store, signals: dict[str, Any], start: date, end: date,
-           today: date, zone: tzinfo, group_key: str | None = None) -> int | None:
+           today: date, zone: tzinfo, group_key: str | None = None,
+           facts: dict[str, tuple[dict[str, str], str]] | None = None) -> int | None:
+    # `facts` keeps the little a case needs from its large session for the next adoption.
+    facts = {} if facts is None else facts
     match = {k: v for k, v in signals.items()
              if k in {"tool", "error_class", "command_family"} and v}
     members: set[str] | None = None
@@ -136,10 +144,13 @@ def _tasks(store: Store, signals: dict[str, Any], start: date, end: date,
         day = _case_day(case, zone)
         if day is None or not start <= day <= min(end, today):
             continue
-        session = store.get("sessions", case["session_snapshot"])
-        values = groups.signals({"rubric": ""}, case, session)
+        if key not in facts:
+            session = store.get("sessions", case["session_snapshot"])
+            facts[key] = (groups.signals({"rubric": ""}, case, session),
+                          digest([session["agent"], session["session_id"]]))
+        values, task = facts[key]
         if members is not None or all(values[k] == v for k, v in match.items()):
-            found.add(digest([session["agent"], session["session_id"]]))
+            found.add(task)
     return len(found)
 
 
@@ -212,6 +223,7 @@ def build(store: Store, days: int = 28, today: date | None = None, *,
             " / ".join(str(v) for v in row["signals"].values() if v))
     private["group_window"] = f"{report.get('window_days', 0)} days up to {report.get('day', 'unknown')}"
     adoptions = []
+    facts: dict[str, tuple[dict[str, str], str]] = {}
     for key in store.keys("adoptions"):
         row = store.get("adoptions", key)
         adopted = date.fromisoformat(row["adopted_at"])
@@ -219,9 +231,9 @@ def build(store: Store, days: int = 28, today: date | None = None, *,
                       if g["group_key"] == row.get("group_key")), {})
         signals = row.get("signals") or group.get("signals") or {}
         private["adoptions"][key] = row["title"]
+        before = scores.daily(store, days=14, today=adopted - timedelta(days=1), zone=zone)
+        after = scores.daily(store, days=14, today=adopted + timedelta(days=14), zone=zone)
         for rid in row["rubric_ids"]:
-            before = scores.daily(store, days=14, today=adopted - timedelta(days=1), zone=zone)
-            after = scores.daily(store, days=14, today=adopted + timedelta(days=14), zone=zone)
             versions = {r["rubric_version"] for r in before + after if r["rubric_id"] == rid}
             versions.update(r.version for r in rubrics if r.id == rid)
             for version in sorted(versions):
@@ -231,9 +243,9 @@ def build(store: Store, days: int = 28, today: date | None = None, *,
                 adoptions.append({"adoption_id": key, "rubric_id": _rubric_id(rid),
                     "rubric_version": version, "before": counts[0], "after": counts[1],
                     "tasks_before": _tasks(store, signals, adopted - timedelta(days=14),
-                                           adopted - timedelta(days=1), today, zone, row.get("group_key")),
+                                           adopted - timedelta(days=1), today, zone, row.get("group_key"), facts),
                     "tasks_after": _tasks(store, signals, adopted + timedelta(days=1),
-                                          adopted + timedelta(days=14), today, zone, row.get("group_key"))})
+                                          adopted + timedelta(days=14), today, zone, row.get("group_key"), facts)})
     cycle = load_json_dict(store.root / "last_cycle.json")
     progress = cycle.get("diagnosis", cycle.get("progress", {}).get("diagnosis", {}))
     cost = _cost(journal, start, today, zone)
@@ -377,9 +389,10 @@ def write(store: Store, *, days: int = 28, format: str = "md") -> str:
     if type(days) is not int or not 1 <= days <= 366:
         raise AutError("improve: report-card days must be 1..366")
     zone = configured_zone()
-    for rubric in judge._rubrics():
-        qualify.run(store, rubric.id)
-    card = build(store, days=days, zone=zone)
+    with store.reading_once():
+        for rubric in judge._rubrics():
+            qualify.run(store, rubric.id)
+        card = build(store, days=days, zone=zone)
     markdown, page = to_markdown(card), to_html(card)
     atomic_write_text(store.root / "report-card.md", markdown)
     atomic_write_text(store.root / "report-card.html", page)
