@@ -1,4 +1,6 @@
+from agent_usage_tracker import observations
 from agent_usage_tracker.observations import ingest, records, validate_record
+from itertools import product
 import os
 import pytest
 
@@ -271,3 +273,61 @@ def test_tool_quarantine_is_durable_and_scoped(tmp_path):
     with sqlite3.connect(db) as connection:
         assert json.loads(connection.execute('SELECT body FROM tool_disputes').fetchone()[0])['status'] == 'error'
         assert connection.execute('SELECT count(*) FROM tool_disputes').fetchone()[0] == 1
+
+
+def test_primary_ownership_matches_the_source_wide_rule(tmp_path):
+    db = tmp_path / "db"  # One store: a source must not own another source's streams.
+    calls = tuple(product(("one", "two"), ("primary", "crosscheck")))
+    for number, sequence in enumerate(product(calls, repeat=3)):
+        source, roles, owners = f"sdk{number}", {}, set()
+        for index, (stream, role) in enumerate(sequence):
+            row = {**usage(), "id": f"r{index}"}
+            if roles.get(stream, role) != role:
+                expected = "stream role changed"
+            elif role == "primary" and owners and stream not in owners:
+                expected = "overlapping primary"
+            else:
+                ingest(db, [row], source=source, stream=stream, role=role)
+                roles[stream] = role
+                if role == "primary":
+                    owners.add(stream)
+                continue
+            with pytest.raises(ValueError, match=expected):
+                ingest(db, [row], source=source, stream=stream, role=role)
+
+
+def test_store_limit_is_reported_before_overlap(tmp_path, monkeypatch):
+    db = tmp_path / "db"
+    ingest(db, [usage()], source="sdk", stream="one", role="primary")
+    monkeypatch.setattr(observations, "MAX_STORE_RECORDS", 1)
+    with pytest.raises(ValueError, match="store limit reached"):
+        ingest(db, [usage()], source="sdk", stream="two", role="primary")
+
+
+@pytest.mark.parametrize("role", ["primary", "crosscheck"])
+def test_ingest_work_does_not_grow_with_the_store(tmp_path, monkeypatch, role):
+    db, connect, steps = tmp_path / "db", observations._connect, 0
+
+    def counting_connect(store):
+        connection = connect(store)
+
+        def step():
+            nonlocal steps
+            steps += 1
+            return 0
+
+        connection.set_progress_handler(step, 1)
+        return connection
+
+    def cost(ident):
+        nonlocal steps
+        steps = 0
+        with monkeypatch.context() as patch:
+            patch.setattr(observations, "_connect", counting_connect)
+            ingest(db, [{**usage(), "id": ident}], source="sdk", stream="one", role=role)
+        return steps
+
+    ingest(db, [usage()], source="sdk", stream="one", role=role)
+    small = cost("small")
+    ingest(db, [{**usage(), "id": f"r{i}"} for i in range(1000)], source="sdk", stream="one", role=role)
+    assert 0 < cost("large") < small + 100  # SQLite steps; a scan adds at least one per stored row.

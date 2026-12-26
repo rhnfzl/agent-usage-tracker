@@ -214,11 +214,18 @@ def ingest(
                 if size >= MAX_STORE_RECORDS:
                     raise ValueError("store limit reached")
                 # Primary ownership is source-wide: alternate streams must be crosschecks.
-                owners = db.execute(
-                    "SELECT DISTINCT stream FROM observations WHERE source=? AND role='primary'",
-                    (source,),
-                ).fetchall()
-                if role == "primary" and owners and (stream,) not in owners:
+                # The primary key finds this stream's rows at once; only its first row needs the source scan.
+                if (
+                    role == "primary"
+                    and not db.execute(
+                        "SELECT 1 FROM observations WHERE source=? AND stream=? AND role='primary' LIMIT 1",
+                        (source, stream),
+                    ).fetchone()
+                    and db.execute(
+                        "SELECT 1 FROM observations WHERE source=? AND role='primary' LIMIT 1",
+                        (source,),
+                    ).fetchone()
+                ):
                     raise ValueError("overlapping primary streams; use crosscheck")
                 if r["kind"] == "usage" and "counter" in r:
                     identity = (source, stream, r["counter"])
