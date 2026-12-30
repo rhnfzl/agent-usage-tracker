@@ -355,7 +355,7 @@ def audit(store: Store, home: Path, *, days: int = 7, limit: int = 40,
             skip("unreadable_sources", "the log could not be read; a .zst log needs zstd", agent, candidate)
             continue
         if evidence is None:
-            skip("automated_sources", "a sub-agent chat; those are not saved", agent, candidate)
+            skip("automated_sources", "a sub-agent or automated chat; those are not saved", agent, candidate)
             continue
         # A chosen session may have been started by an app; the recent-work sample leaves those out.
         if evidence["origin"] == "subagent" or evidence["origin"] == "automated" and not session_ids:
