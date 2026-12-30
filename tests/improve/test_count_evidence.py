@@ -135,6 +135,23 @@ def test_count_evidence_checks_original_codex_records(tmp_path, extra, expected,
         assert "text" not in row
 
 
+@pytest.mark.parametrize(("records", "expected"), [
+    ("CI", 1), ("CICI", 2), ("CrI", 1), ("C", 1), ("I", 1), ("CII", 2),
+])
+def test_codex_compaction_is_counted_once(tmp_path, records, expected):
+    """Codex writes a `compacted` record and then an item record for the same compaction."""
+    kinds = {"C": lambda n: ("compacted", {"message": ""}),
+             "I": lambda n: ("event_msg", {"type": "item_completed", "item": {
+                 "type": "ContextCompaction", "id": f"item-{n}"}}),
+             "r": lambda n: ("event_msg", {"type": "agent_message", "message": "Working"})}
+    path = tmp_path / "codex.jsonl"
+    path.write_text("".join(json.dumps({"type": kind, "timestamp": "2026-11-02T09:00:00Z",
+                                        "payload": payload}) + "\n"
+                            for kind, payload in (kinds[c](n) for n, c in enumerate(records))))
+    session = read_session(path, "codex")
+    assert sum(event["kind"] == "compaction" for event in session["events"]) == expected
+
+
 @pytest.mark.parametrize("mode", ["original", "moved", "fork", "limited"])
 def test_native_session_revision_is_bound_to_the_first_observed_turn(tmp_path, mode):
     rev = "b" * 40

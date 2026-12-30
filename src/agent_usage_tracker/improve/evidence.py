@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import tempfile
 from collections import Counter
 from collections.abc import Callable, Iterator
+from contextlib import closing, contextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 
 from ..collectors import claude_code, codex
 from ..collectors._util import dict_or_empty
@@ -161,10 +163,24 @@ def _codex_message_text(item: dict[str, Any]) -> str:
             + "\n</rollout_ids>\n</oai-mem-citation>")
 
 
+@contextmanager
+def _opened(path: Path) -> Iterator[IO[bytes]]:
+    """The log for reading. A compressed Codex log is unpacked to a nameless temporary file first,
+    because the readers seek to its end."""
+    if path.suffix != ".zst":
+        with path.open("rb") as stream:
+            yield stream
+        return
+    with tempfile.TemporaryFile() as unpacked, closing(codex._stream_lines(str(path))) as lines:
+        unpacked.writelines(lines)
+        unpacked.seek(0)
+        yield unpacked
+
+
 def _recent_records(path: Path, budget: int,
                     observation: dict[str, int] | None = None) -> Iterator[tuple[int, int, bytes]]:
     """Keep the first metadata record and a tail, using byte offsets for unknown ordinals."""
-    with path.open("rb") as stream:
+    with _opened(path) as stream:
         size = stream.seek(0, 2)
         if observation is not None:
             observation["size"] = size
@@ -231,6 +247,7 @@ def read_session(path: Path, agent: str, max_bytes: int = BYTE_LIMIT,
     observation: dict[str, int] = {}
     prefix_omitted = False
     unknown_copy_boundary = False
+    compaction_recorded = False
     pi_previous: str | None = None
     pi_fork_time: datetime | None = None
 
@@ -281,7 +298,7 @@ def read_session(path: Path, agent: str, max_bytes: int = BYTE_LIMIT,
             last_closed = False
 
     def prefix_records() -> Iterator[tuple[int, int, bytes]]:
-        with path.open("rb") as stream:
+        with _opened(path) as stream:
             offset = 0
             for line in range(1, 1_000_001):
                 raw = stream.readline(max_bytes - offset + 1)
@@ -475,6 +492,7 @@ def read_session(path: Path, agent: str, max_bytes: int = BYTE_LIMIT,
                     emit("tool_gap", "Unsupported Codex tool record", line, record)
             elif kind == "compacted":
                 model_calls = None
+                compaction_recorded = True
                 emit("compaction", "context was compacted", line, record)
             elif kind == "event_msg":
                 item = dict_or_empty(payload.get("item"))
@@ -562,7 +580,10 @@ def read_session(path: Path, agent: str, max_bytes: int = BYTE_LIMIT,
                 elif sub == "context_compacted" or (
                         sub == "item_completed" and item.get("type") == "ContextCompaction"):
                     model_calls = None
-                    emit("compaction", "context was compacted", line, record, key=item.get("id"))
+                    # Codex follows its `compacted` record with this one for the same compaction.
+                    if not compaction_recorded:
+                        emit("compaction", "context was compacted", line, record, key=item.get("id"))
+                    compaction_recorded = False
                 elif (sub == "item_completed" and item.get("type") == "Extension"
                       and item.get("kind") == "web.search" and isinstance(item.get("id"), str)
                       and item["id"] and isinstance(item.get("results"), list)

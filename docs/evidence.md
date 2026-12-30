@@ -53,6 +53,31 @@ with `event` and the returned `next_offset`. Context also works on metadata-only
 Pair inspection gives an agent evidence of what ran and what happened. Compare independent
 attempts before treating a match count as evidence of a recurring pattern.
 
+## Save the sessions you choose
+
+A capture takes recent sessions: up to 200, from the last 90 days at most. To save older ones,
+name them by their session ID. Their age does not matter while the log is on this machine.
+
+```sh
+aut evidence capture --session SESSION_UUID --session OTHER_SESSION_UUID
+```
+
+Any tool that searches your agent history can supply the IDs. For example,
+[Funes](https://github.com/huggingface/funes) prints one after `get` in each result. AUT does not
+need or call it.
+
+```sh
+funes recall "database migration failed halfway" --oneline
+aut evidence capture --session ID_FROM_THE_RESULT
+```
+
+The report lists each session it did not save under `not_saved`, with the reason. Sub-agent
+sessions are not saved. A session that is still active needs a later try or a lower `--idle-s`.
+`--session` ignores `--days` and `--limit`, and cannot be combined with `--project`. It also reads
+compressed Codex logs, which needs the `zstd` command. A session can have two logs that differ, such as a copy in another
+profile. AUT saves both and marks them as ambiguous. For a log over 16 MiB, AUT keeps the most
+recent part; raise the budget with `--max-mib`.
+
 ## List, grep, and read captured evidence
 
 Use these commands the way you use a directory listing, a literal grep, and a file read.

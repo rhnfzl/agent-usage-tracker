@@ -43,6 +43,8 @@ def register(commands: Any) -> None:
     capture.add_argument("--limit", type=int, default=20)
     capture.add_argument("--idle-s", type=int, default=120)
     capture.add_argument("--project", type=Path)
+    capture.add_argument("--session", dest="sessions", action="append", default=[], metavar="ID",
+                         help="save this main session of any age instead of recent ones (repeatable)")
     capture.add_argument("--no-observe", action="store_true", help="keep this capture local")
     actions.add_parser("observe", help="send the selected audit or bundle to session observability")
     capture.add_argument("--max-mib", type=int, default=BYTE_LIMIT // _MIB,
@@ -185,7 +187,7 @@ def run(args: argparse.Namespace) -> None:
         writable = Store(root)
         value = audit(writable, Path.home(), days=args.days, limit=args.limit,
                       idle_s=args.idle_s, project=args.project, capture_full=args.content == "full",
-                      max_bytes=args.max_mib * _MIB)
+                      max_bytes=args.max_mib * _MIB, session_ids=args.sessions)
         if not args.no_observe and os.environ.get("AUT_SESSION_OBSERVABILITY_URL"):
             from .session_observability import publish
             try:
