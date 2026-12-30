@@ -242,9 +242,10 @@ def audit(store: Store, home: Path, *, days: int = 7, limit: int = 40,
     """Freeze recent sessions, or only the main sessions named by their native ids, of any age."""
     if session_ids and project:
         raise AutError("evidence: choose sessions by id or by project, not both")
+    session_ids = list({_native_id(asked) or asked: asked for asked in session_ids}.values())
     if len(session_ids) > 200:
         raise AutError("evidence: choose at most 200 sessions")
-    if not 1 <= days <= 90 or not 1 <= limit <= 200 or idle_s < 0:
+    if not session_ids and (not 1 <= days <= 90 or not 1 <= limit <= 200) or idle_s < 0:
         raise AutError("improve: days must be 1..90 and session limit 1..200")
     now = time.time()
     since = since_epoch if since_epoch is not None else 0. if session_ids else now - days * 86400
@@ -352,7 +353,8 @@ def audit(store: Store, home: Path, *, days: int = 7, limit: int = 40,
                                         track_native_items=agent == "codex" and bool(mirrors),
                                         turn_revision=turn_revision)
         except (OSError, ValueError, TypeError, OverflowError, sqlite3.DatabaseError, AutError):
-            skip("unreadable_sources", "the log could not be read; a .zst log needs zstd", agent, candidate)
+            skip("unreadable_sources", "the log could not be read" + (
+                "; a .zst log needs zstd" if str(candidate).endswith(".zst") else ""), agent, candidate)
             continue
         if evidence is None:
             skip("automated_sources", "a sub-agent or automated chat; those are not saved", agent, candidate)
@@ -392,7 +394,7 @@ def audit(store: Store, home: Path, *, days: int = 7, limit: int = 40,
             continue
         if not evidence["events"]:
             skip("no_recent_evidence", "imported from another agent; save the original session"
-                 if evidence["coverage"].get("imported_records") else "the log holds no readable messages",
+                 if evidence["coverage"].get("imported_records") else "AUT found no messages of this session in the log",
                  agent, candidate)
             continue
         evidence.pop("native_item_turns", None)

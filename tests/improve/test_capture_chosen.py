@@ -119,6 +119,29 @@ def test_a_copy_imported_from_another_agent_points_to_the_original(home, tmp_pat
     assert "imported from another agent" in capture(capsys, tmp_path, OLD, code=1)
 
 
+def test_named_sessions_stay_local_when_a_receiver_is_configured(home, tmp_path, capsys, monkeypatch):
+    from agent_usage_tracker.improve import session_observability
+
+    claude(home, OLD)
+    monkeypatch.setenv("AUT_SESSION_OBSERVABILITY_URL", "https://receiver.example.test")
+    monkeypatch.setattr(session_observability, "publish", lambda *a: pytest.fail("sent a named session"))
+    report, _, _ = capture(capsys, tmp_path, OLD)
+    assert "observability" not in report
+
+
+def test_two_spellings_of_one_id_name_one_session(home, tmp_path, capsys):
+    claude(home, OLD)
+    report, _, saved = capture(capsys, tmp_path, OLD, f"export_{OLD}")
+    assert len(saved) == 1 and "not_saved" not in report
+
+
+def test_a_sub_agent_stays_one_after_an_automation_prompt(home, tmp_path, capsys):
+    prompt = "Automation: nightly\nAutomation ID: nightly\n"
+    assert module.codex.is_scheduled_automation(prompt)
+    codex(home, HELPER, prompt, source={"subagent": {"thread_spawn": {}}})
+    assert "sub-agent" in capture(capsys, tmp_path, HELPER, code=1)
+
+
 def test_a_project_and_named_sessions_do_not_mix(home, tmp_path):
     with pytest.raises(module.AutError, match="not both"):
         module.audit(Store(tmp_path / "private"), home, project=tmp_path, session_ids=[OLD])

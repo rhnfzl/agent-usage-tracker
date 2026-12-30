@@ -71,12 +71,14 @@ funes recall "database migration failed halfway" --oneline
 aut evidence capture --session ID_FROM_THE_RESULT
 ```
 
-The report lists each session it did not save under `not_saved`, with the reason. Sub-agent
-sessions are not saved. A session that is still active needs a later try or a lower `--idle-s`.
+The report lists each session it did not save under `not_saved`, with the reason. If it saved
+none, the command fails and prints the reasons. Sub-agent sessions and Cursor chats started by
+`aut cursor-run` are not saved. A session that is still active needs a later try or a lower `--idle-s`.
 `--session` ignores `--days` and `--limit`, and cannot be combined with `--project`. It also reads
 compressed Codex logs, which needs the `zstd` command. A session can have two logs that differ, such as a copy in another
 profile. AUT saves both and marks them as ambiguous. For a log over 16 MiB, AUT keeps the most
-recent part; raise the budget with `--max-mib`.
+recent part; raise the budget with `--max-mib`. Named sessions stay on this machine: run
+`aut evidence --audit AUDIT_ID observe` to send them to a configured receiver.
 
 ## List, grep, and read captured evidence
 
@@ -475,7 +477,7 @@ With a destination configured, `aut evidence capture` sends the new audit with
 redacted content by default. Set `AUT_SESSION_OBSERVABILITY=metadata` for event
 references and coverage, `full` for available raw session text, or `off` to stop
 delivery. Use `capture --no-observe` to keep a single capture local. A capture or
-bundle can further restrict what is sent. Redaction masks recognized patterns.
+bundle can further restrict what is sent. A capture with `--session` is never sent on its own. Redaction masks recognized patterns.
 Review the content policy and the receiver's retention before sharing private work.
 
 A delivery failure appears in the capture's JSON as `observability.status=failed`.

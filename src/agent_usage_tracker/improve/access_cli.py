@@ -188,7 +188,8 @@ def run(args: argparse.Namespace) -> None:
         value = audit(writable, Path.home(), days=args.days, limit=args.limit,
                       idle_s=args.idle_s, project=args.project, capture_full=args.content == "full",
                       max_bytes=args.max_mib * _MIB, session_ids=args.sessions)
-        if not args.no_observe and os.environ.get("AUT_SESSION_OBSERVABILITY_URL"):
+        # A named session can be of any age, so it leaves this machine only through `observe`.
+        if not args.no_observe and not args.sessions and os.environ.get("AUT_SESSION_OBSERVABILITY_URL"):
             from .session_observability import publish
             try:
                 value["observability"] = publish(args.content, writable, value["audit_id"], None)

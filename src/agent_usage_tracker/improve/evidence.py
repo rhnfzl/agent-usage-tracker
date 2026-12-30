@@ -515,7 +515,7 @@ def read_session(path: Path, agent: str, max_bytes: int = BYTE_LIMIT,
                         seen_native_turns.add(active_turn)
                 elif sub == "user_message":
                     message = payload.get("message", "")
-                    if codex.is_scheduled_automation(message):
+                    if origin != "subagent" and codex.is_scheduled_automation(message):
                         origin = "automated"
                     emit("prompt", message, line, record)
                 elif sub == "agent_message":
