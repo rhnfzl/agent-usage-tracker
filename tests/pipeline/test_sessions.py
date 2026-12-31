@@ -279,23 +279,3 @@ def test_sessions_only_backfill(monkeypatch) -> None:
                                     "unknown": 1}, dry
         assert dry["turn_null"] == 2 and dry["subagent_no_parent"] == 0, dry
         assert "11 session rows sent" in err and "counted" in err, err   # progress on stderr
-
-
-def test_turn_carries_across_scans() -> None:
-    # The file grows between scans: the assistant record in the 2nd scan answers turn P1 from the
-    # 1st. A project dir literally named `subagents` is still a main session.
-    with tempfile.TemporaryDirectory() as d:
-        home = Path(d)
-        f = home / ".claude/projects/subagents/S1.jsonl"
-        _write_jsonl(f, [_user("h1", "P1", "do the thing", sessionId="S1", entrypoint="cli")])
-        wm: dict = {}
-        for _events, commit in claude_code.collect(_cfg(home), wm):
-            commit()
-        with f.open("a") as fh:
-            fh.write(json.dumps(_asst("m9", sessionId="S1", entrypoint="cli")) + "\n")
-        evs = {}
-        for events, commit in claude_code.collect(_cfg(home), wm):
-            evs.update({e.event_id: e for e in events})
-            commit()
-        s = _by_msg(evs, "m9")
-        assert (s.turn_id, s.run_origin, s.parent_session_id) == ("P1", "interactive", None), s

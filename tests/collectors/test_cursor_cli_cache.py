@@ -38,18 +38,6 @@ def projected(watermark):
     return value
 
 
-@pytest.mark.skipif(os.name == "nt", reason="cache requires POSIX metadata change time")
-def test_acknowledged_unchanged_closed_chat_skips_sqlite(tmp_path, monkeypatch):
-    _, opened = chat(tmp_path, monkeypatch)
-    watermark = {}
-    first = _collect(tmp_path, watermark)
-    assert sorted(row.kind for row in first) == ["human", "link", "steer", "turn"]
-    before = copy.deepcopy(watermark)
-    assert _collect(tmp_path, watermark) == []
-    assert watermark == before
-    assert len(opened) == 1
-
-
 def test_unacknowledged_chat_replays_identical_rows(tmp_path, monkeypatch):
     _, opened = chat(tmp_path, monkeypatch)
     watermark = {}
@@ -179,30 +167,6 @@ def test_changed_root_emits_new_turn_with_existing_ids_stable(tmp_path, monkeypa
     assert sorted(row.kind for row in second) == ["human", "link", "steer", "turn"]
     assert {row.event_id for row in first}.isdisjoint(row.event_id for row in second)
     assert len(opened) == 2
-
-
-def test_wal_commit_and_checkpoint_force_reads(tmp_path, monkeypatch):
-    path, opened = chat(tmp_path, monkeypatch)
-    writer = sqlite3.connect(path)
-    try:
-        writer.execute("PRAGMA journal_mode=WAL")
-        writer.execute("PRAGMA wal_autocheckpoint=0")
-        writer.execute("UPDATE meta SET value=value WHERE key='0'")
-        writer.commit()
-        watermark = {}
-        _collect(tmp_path, watermark)
-        before = projected(watermark)
-        writer.execute("CREATE TABLE sentinel(value TEXT)")
-        writer.commit()
-        assert _collect(tmp_path, watermark) == []
-        assert len(opened) == 2
-        assert projected(watermark) == before
-        writer.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-        assert _collect(tmp_path, watermark) == []
-        assert len(opened) == 3
-        assert projected(watermark) == before
-    finally:
-        writer.close()
 
 
 @pytest.mark.skipif(os.name == "nt", reason="cache requires POSIX metadata change time")

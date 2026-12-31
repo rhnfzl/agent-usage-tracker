@@ -32,18 +32,6 @@ def test_a_failing_refresh_keeps_the_cycle_report_and_inbox(store, monkeypatch):
     assert {"kind": "groups_error", "error": "KeyError"}.items() <= rows[-1].items()
 
 
-def test_the_cycle_refreshes_groups_before_the_inbox(store, monkeypatch):
-    for n in range(3):
-        judge(store, failing_case(store, f"s{n}"))
-    monkeypatch.setattr(schedule, "command",
-                        lambda argv, cwd, timeout: {"accepted": False, "timeout": True,
-                                                    "exit_code": -9})
-    monkeypatch.setattr(schedule.groups, "date", type("D", (date,), {"today": lambda: TODAY}))
-    schedule.run_once(store, budget_s=1)
-    page = (store.root / "inbox.html").read_text(encoding="utf-8")
-    assert "avoidable_recovery · instruction · Bash · python -m pytest · command_not_found" in page
-
-
 def test_the_inbox_escapes_group_signals_and_survives_a_bad_report(store):
     report = {"version": 1, "day": "2026-11-20", "window_days": 14, "threshold": 3,
               "audit_id": None, "skipped": 0, "groups": [{

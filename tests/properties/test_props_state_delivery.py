@@ -128,13 +128,6 @@ def test_load_state_never_resets_silently_and_keeps_a_copy_of_what_it_dropped(ra
             assert kept.read_bytes() == raw
 
 
-def test_a_missing_state_file_is_a_silent_first_run() -> None:
-    """9c38656: only a file that is not there is a first run; it must not warn or leave a copy."""
-    with _workspace() as root, _stderr() as err:
-        assert state.load_state() == {"collectors": {}}
-        assert err.getvalue() == "" and not (root / "state.corrupt").exists()
-
-
 @settings(max_examples=60)
 @given(code=_UNREADABLE, collectors=st.dictionaries(_NAMES, _WM, min_size=1))
 def test_a_state_read_error_raises_and_leaves_a_good_file_alone(

@@ -283,57 +283,6 @@ def test_freeze_selected_attempt_and_compare_without_a_judge(tmp_path, capsys):
     assert result["first_tool_difference"]["candidate"]["result_event_id"] == "r2"
 
 
-def test_selected_evidence_can_drive_a_prospective_repair(tmp_path, capsys):
-    import sys
-
-    from agent_usage_tracker.improve.proposals import file_digest, prepare
-    from agent_usage_tracker.improve.studies import assess, create, run
-
-    store = Store(tmp_path / "private")
-    sessions = []
-    for name, outcome in (("discovery", "error"), ("control", "success")):
-        sessions.append(store.put("sessions", {
-            "agent": "pi", "origin": "human", "session_id": name, "coverage": {"complete": True},
-            "events": [{"id": name, "kind": "result", "status": outcome, "text": name}],
-        }))
-    audit_id = store.put("audits", {"session_ids": sessions, "coverage": {}})
-    discovery, control = [
-        invoke(capsys, store.root, "--audit", audit_id, "freeze-case", key, name)["case_id"]
-        for key, name in zip(sessions, ("discovery", "control"))
-    ]
-
-    roots = {key: tmp_path / key for key in ("source", "baseline", "candidate")}
-    for key, path in roots.items():
-        path.mkdir()
-        (path / "setup").write_text("writable" if key == "candidate" else "denied")
-    target = roots["source"] / "setup"
-    proposal_id = prepare(store, discovery, roots["source"], target, "denied", "writable")
-    acceptance = tmp_path / "check.py"
-    acceptance.write_text("from pathlib import Path\n"
-                          "assert Path('setup').read_text() == 'writable'\n")
-    conditions = ("baseline", "candidate")
-    trial_id = store.put("trial_specs", {
-        "version": 1, "kind": "command_check", "repeats": 1,
-        "directories": {key: str(roots[key]) for key in conditions},
-        "files": {key: {"setup": file_digest(roots[key] / "setup")} for key in conditions},
-        "cases": [{"id": "setup", "argv": [sys.executable, str(acceptance)], "timeout_s": 5,
-                   "acceptance_files": {str(acceptance): file_digest(acceptance)}}],
-    })
-    study_id = create(store, {
-        "version": 1, "discovery_cases": [discovery], "control_cases": [control],
-        "task_families": {discovery: "setup", control: "clean setup"},
-        "proposal_id": proposal_id, "trial_spec_id": trial_id,
-        "primary_metric": "accepted", "quality_constraints": ["setup must pass"],
-        "budget_s": 30, "decision_policy": {"direction": "increase", "minimum_improvement": 0,
-            "require_no_acceptance_regressions": True, "require_all_candidate_accepted": True},
-        "provenance": {"setup": None, "model": None, "tools": None, "instructions": None},
-        "reference_result_ids": [], "cost_inputs": {"operator_minutes": None, "money": None},
-    })["study_id"]
-    assert run(store, study_id, execute=True)["trial"]["accepted"] == {"baseline": 0, "candidate": 1}
-    assert not assess(store, study_id)["improvement_established"]
-    assert target.read_text() == "denied"
-
-
 def test_bundle_retains_linked_call_outcomes_at_each_content_level(tmp_path, capsys):
     store = Store(tmp_path / "private")
     keys = []

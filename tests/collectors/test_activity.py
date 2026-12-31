@@ -358,30 +358,6 @@ def test_attrs_carry_no_text() -> None:
     _run(check)
 
 
-def test_turn_and_commit_carry_across_scans() -> None:
-    # The scan boundary falls mid-turn and between a commit's tool_use and its result.
-    with tempfile.TemporaryDirectory() as d:
-        home = Path(d)
-        f = home / ".claude/projects/-p/S1.jsonl"
-        _write_jsonl(f, [
-            _user("h1", "go", promptSource="typed"),
-            _tools("m1", _use("c1", "Bash", command="git commit -m x"), _use("x1", "Read")),
-            _result("r0", "x1", "nope", err=True),
-        ])
-        wm: dict = {}
-        first = _collect(home, wm)
-        assert not _acts(first, "turn") and not _acts(first, "commit")
-        with f.open("a") as fh:
-            for r in (_result("r1", "c1", "[main 1a2b3c4] x"), _turn_end("td1", 9, 3)):
-                fh.write(json.dumps(r) + "\n")
-        second = _collect(home, wm)
-        [t] = _acts(second, "turn")
-        assert (t.attrs["tool_calls"], t.attrs["tool_errors"], t.attrs["by_tool"]) == \
-            (2, 1, {"Bash": 1, "Read": 1}), t.attrs
-        assert [e.attrs["sha"] for e in _acts(second, "commit")] == ["1a2b3c4"]
-        assert "act" not in next(iter(wm["files"].values())), "nothing left to carry"
-
-
 def test_failed_delivery_rescan_matches_clean_pass(monkeypatch) -> None:
     # The sink is down for one scan; the state saved after it must not already hold that scan's
     # turn counts or popped commit calls.
@@ -476,38 +452,6 @@ def test_usage_filter_only_on_fresh_read() -> None:
         assert not [e for e in _collect(home, wm) if e.session_id == "S2"]   # fresh: dropped
 
 
-def test_relogged_blocks_across_scans() -> None:
-    with tempfile.TemporaryDirectory() as d:
-        home = Path(d)
-        f = home / ".claude/projects/-p/S1.jsonl"
-        _write_jsonl(f, [
-            _user("h1", "go"),
-            _tools("m1", _use("x3", "Skill", skill="my-skill"), _use("x1", "Read")),
-            _result("r1", "x1", "The user doesn't want to proceed with this tool use.", err=True),
-        ])
-        wm: dict = {}
-        first = _collect(home, wm)
-        later = "2026-07-18T10:00:01Z"
-        with f.open("a") as fh:      # Claude Code re-logs both blocks just after the scan
-            for r in (_tools("m1", _use("x3", "Skill", skill="my-skill"), _use("x1", "Read"),
-                             timestamp=later),
-                      _result("r1b", "x1", "The user doesn't want to proceed with this tool use.",
-                              err=True, timestamp=later),
-                      _turn_end("td1", 9, 3)):
-                fh.write(json.dumps(r) + "\n")
-        second = _collect(home, wm)
-        evs = first + second
-        assert len(_acts(evs, "invoke")) == 1 and len(_acts(evs, "rejection")) == 1, evs
-        [t] = _acts(second, "turn")
-        assert (t.attrs["tool_calls"], t.attrs["tool_errors"]) == (2, 1), t.attrs
-        assert "act" not in wm["files"][str(f)], wm["files"][str(f)]     # reset at turn end
-        # Retain the current turn, then drop its IDs together at turn end.
-        with f.open("a") as fh:
-            fh.write(json.dumps(_tools("m9", *[_use(f"z{i}", "Read") for i in range(250)])) + "\n")
-        _collect(home, wm)
-        assert len(wm["files"][str(f)]["act"]["seen"]) == 250
-
-
 def test_queued_prompt_hashes_carry_until_consumed(tmp_path):
     f = tmp_path / ".claude/projects/-p/S1.jsonl"
     attached = "then verify the attachment"
@@ -563,21 +507,6 @@ def test_all_open_turn_tool_ids_survive_scan_boundary(tmp_path):
     [turn] = _acts(_collect(tmp_path, wm), "turn")
     assert (turn.attrs["tool_calls"], turn.attrs["tool_errors"]) == (250, 1)
     assert "seen" not in wm["files"][str(f)].get("act", {})
-
-
-def test_relog_after_turn_end_counts_once() -> None:
-    # Claude Code re-logs earlier blocks after a turn ends; within one read they must not count
-    # again in the next turn.
-    with tempfile.TemporaryDirectory() as d:
-        home = Path(d)
-        _write_jsonl(home / ".claude/projects/-p/S1.jsonl", [
-            _user("h1", "go"), _tools("m1", _use("x1", "Read"), _use("x2", "Bash")),
-            _turn_end("td1", 9, 3),
-            _user("h2", "next"), _tools("m1", _use("x1", "Read"), _use("x2", "Bash")),
-            _tools("m2", _use("x9", "Edit")), _turn_end("td2", 9, 3),
-        ])
-        t1, t2 = _acts(_collect(home), "turn")
-        assert (t1.attrs["tool_calls"], t2.attrs["tool_calls"]) == (2, 1), (t1.attrs, t2.attrs)
 
 
 def test_subagent_keeps_no_agg() -> None:

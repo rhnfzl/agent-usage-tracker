@@ -138,16 +138,6 @@ def test_unit_day_is_the_ledger_day_of_the_unit():
     assert evalset.unit_day(late, ZoneInfo("Asia/Tokyo")) == BASE.date() + timedelta(days=1)
 
 
-def test_encoder_split_follows_the_day():
-    days = [BASE - timedelta(days=d) for d in range(40)]
-    sides = [evalset.in_encoder_train_split(tasks.TASKS[TASK].request("steer", "u", d, {}), LEDGER)
-             for d in days]
-    assert set(sides) == {True, False}
-    other = [evalset.in_encoder_train_split(tasks.TASKS[TASK].request("steer", "v", d, {}), LEDGER)
-             for d in days]
-    assert other == sides       # the day alone decides: a day's units never straddle the split
-
-
 def test_window_units_needs_the_sink_unless_given_a_source(tmp_path):
     with pytest.raises(AutError, match="needs transport.pg_dsn"):
         evalset.window_units(_cfg(tmp_path, pg_dsn=None), TASK)

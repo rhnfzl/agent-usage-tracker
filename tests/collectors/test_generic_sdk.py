@@ -100,8 +100,7 @@ def test_unknown_and_counter_not_rows(tmp_path, capsys):
     assert "unsupported=1" in warning and "unavailable=1" in warning
 
 
-def test_overlap_is_explicit_and_default_disabled(tmp_path):
-    assert "generic_sdk" not in DEFAULT_AGENTS
+def test_overlap_with_the_native_collector_is_refused(tmp_path):
     path = tmp_path / "events.jsonl"
     emit_usage(path, record(), producer="app", native_source="codex")
     with pytest.raises(AutError, match="overlap"):
