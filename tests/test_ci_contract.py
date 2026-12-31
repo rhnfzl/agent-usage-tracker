@@ -39,6 +39,26 @@ def test_required_gate_waits_for_every_validation_job():
         assert result and f'test "${result[1]}" = success' in HOSTED_CI, f"the required gate ignores {job}"
 
 
+def test_a_release_waits_for_the_platforms_a_pull_request_does_not():
+    workflows = ROOT / ".github" / "workflows"
+    platforms = (workflows / "platforms.yml").read_text(encoding="utf-8")
+    release = (workflows / "release.yml").read_text(encoding="utf-8")
+    assert "runs-on: macos-latest" in platforms and "\n  workflow_call:\n" in platforms
+    assert "\n  platforms:\n    uses: ./.github/workflows/platforms.yml\n" in release
+    assert "\n  publish:\n    needs: [build, platforms]\n" in release
+
+
+def test_the_windows_parts_cover_every_test_file():
+    parts = re.search(r"^        part: \[([\d, ]+)\]$", HOSTED_CI, re.M)
+    split = re.search(r"\) % (\d+) -eq \$\{\{ matrix\.part \}\} ", HOSTED_CI)
+    assert parts and split and [int(p) for p in parts[1].split(",")] == list(range(int(split[1])))
+    assert "':(glob)tests/**/test_*.py'" in HOSTED_CI
+    # The parts name their files. One that pytest collects but this pattern misses would skip Windows.
+    collected = {p for d in ("evals", "src", "tests") for n in ("test_*.py", "*_test.py")
+                 for p in (ROOT / d).rglob(n)}
+    assert collected == set((ROOT / "tests").glob("**/test_*.py"))
+
+
 def test_main_push_runs_the_whole_ci_workflow_unless_the_lookup_says_same():
     caller = MAIN_CI.split("\n  ci:\n", 1)[1]
     assert "if: ${{ !cancelled() && needs.tested.outputs.same != 'true' }}\n" in caller

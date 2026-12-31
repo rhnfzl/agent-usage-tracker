@@ -30,6 +30,7 @@ uv run --no-sync pytest -q -n 3 --dist worksteal --max-worker-restart=0 --durati
 ```
 
 The [CI workflow](../.github/workflows/ci.yml) defines the hosted checks. The `CI required` check passes once all of them succeed.
+macOS runs in the separate [Platforms workflow](../.github/workflows/platforms.yml), because GitHub often has no free macOS runner for minutes. It also runs Windows on Python 3.12 to 3.14 after each merge; a pull request tests Windows on 3.11 and 3.15 only. A pull request shows the macOS result but does not wait for it; a release does, and publishes nothing until it passes. If it fails after the merge, fix `main` before the next release.
 In GitHub's branch protection for `main`, require a pull request and the `CI required` check from GitHub Actions.
 Require branches to be up to date before merging, and apply the rule to administrators.
 After a merge, [CI on main](../.github/workflows/main.yml) checks whether the pull request run already tested exactly the files that landed.
@@ -73,5 +74,5 @@ To release, raise `__version__` in `src/agent_usage_tracker/__init__.py` to a ne
 [Tag release](../.github/workflows/tag-release.yml) creates `v<version>` on the merged commit and starts
 [Release](../.github/workflows/release.yml) on that tag. The build checks that the tag matches the package version.
 Release publishes to PyPI through trusted publishing, then creates the GitHub Release for that tag.
-For a failed run, rerun the failed jobs from GitHub Actions.
+For a failed run, rerun the failed jobs from GitHub Actions. Do this also when a release got no macOS runner: GitHub starts no follow-up workflow for a release that another workflow started, so `rerun-lost-runners.yml` cannot do it.
 Use synthetic fixtures in public contributions. Keep session logs, personal labels, and private benchmarks out of commits.
