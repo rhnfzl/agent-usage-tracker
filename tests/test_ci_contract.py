@@ -1,3 +1,4 @@
+import json
 import os
 import re
 import shutil
@@ -101,43 +102,85 @@ def test_main_lookup_skips_only_for_the_tree_a_green_pull_request_run_tested(tmp
     assert output.read_text(encoding="utf-8") == f"same={same}\n"
 
 
-@pytest.mark.skipif(os.name == "nt", reason="the gate runs in bash on an Ubuntu runner")
+def _bash_with_fake_gh(tmp_path, script, env, gh):
+    """Run a workflow step with a `gh` written in shell and a `sleep` that does not wait."""
+    for name, body in (("gh", gh), ("sleep", "")):
+        (tmp_path / name).write_text(f"#!/bin/bash\ncd '{tmp_path}'\n{body}\n", encoding="utf-8")
+        (tmp_path / name).chmod(0o755)
+    return subprocess.run(["bash", "-e", "-c", script], env={"PATH": f"{tmp_path}:{os.environ['PATH']}", **env},
+                          capture_output=True, text=True, timeout=60)
+
+
+def _step(workflow, name):
+    return textwrap.dedent(workflow.split(f"- name: {name}\n", 1)[1].split("        run: |\n", 1)[1].split("\n\n  ")[0])
+
+
+QUEUED, RUNNING, GREEN, RED = "queued", "in_progress", "completed success", "completed failure"
+LOST, HUNG, ERROR = "completed cancelled 0", "completed cancelled 7", "error"
+
+
+@pytest.mark.skipif(os.name == "nt" or not shutil.which("jq"), reason="the gate runs on an Ubuntu runner, with jq")
 @pytest.mark.parametrize(("main", "here", "merge"), [
-    ("completed success", ["queued -"], True),
-    ("completed success", ["in_progress -", "completed success"], True),
-    ("completed success", ["in_progress -", "completed failure"], False),
-    ("completed success", ["completed failure"], False),
-    ("completed success", ["completed cancelled"], True),
-    ("", [""], True),
-    ("completed failure", ["queued -", "in_progress -", "completed success"], True),
-    ("completed failure", ["queued -", "completed cancelled", "queued -"], False),
-    ("completed cancelled\ncompleted failure", ["queued -"], False),
-], ids=["no-runner", "waits-green", "waits-red", "red", "lost-runner", "api-error", "repairs-main",
-        "main-red", "main-red-before-a-lost-runner"])
+    ([GREEN], [QUEUED], True),
+    ([GREEN], [RUNNING, GREEN], True),
+    ([GREEN], [RUNNING, RED], False),
+    ([GREEN], [RUNNING, ERROR, RED], False),
+    ([GREEN], [LOST], True),
+    ([GREEN], [HUNG], False),
+    ([GREEN], [ERROR] * 9, False),
+    ([RED], [QUEUED, RUNNING, GREEN], True),
+    ([RED], [QUEUED, LOST, QUEUED], False),
+    ([LOST, HUNG, GREEN], [QUEUED], False),
+    ([ERROR, RED], [QUEUED], False),
+], ids=["no-runner", "waits-green", "waits-red", "error-while-waiting", "lost-runner", "hung", "no-answer",
+        "repairs-main", "main-red", "main-hung-before-a-lost-runner", "error-on-main"])
 def test_a_red_macos_result_stops_a_merge_but_a_missing_runner_does_not(tmp_path, main, here, merge):
-    """`main` holds the last runs on main, newest first; `here` what this pull request's run says next."""
-    (tmp_path / "main").write_text(main + "\n", encoding="utf-8")
-    (tmp_path / "here").write_text("\n".join(here) + "\n", encoding="utf-8")
-    gh = tmp_path / "gh"
-    gh.write_text(f"""#!/bin/sh
-cd '{tmp_path}'
+    """`main` holds the runs on main, newest first; `here` is what this pull request's run says next."""
+    def answers(name, states):
+        for n, state in enumerate(states):
+            status, conclusion, runner, *_ = [*state.split(), "", "", ""]
+            job = {"name": "test (macos-latest)", "status": status, "conclusion": conclusion or None,
+                   "runner_id": int(runner or 5)}
+            (tmp_path / f"{name}{n}").write_text(state if state == ERROR else json.dumps({"jobs": [job]}))
+    answers("here", here)
+    if main[0] == ERROR:                # the first call fails, the next one answers
+        (tmp_path / "flaky").touch()
+        main = main[1:]
+    answers("m", main)
+    result = _bash_with_fake_gh(tmp_path, _step(HOSTED_CI, "Refuse a merge that breaks macOS"),
+                                {"RUNS": "actions", "HEAD": "head"}, f"""
 case "$2" in
-*branch=main*) [ -s main ] && grep -c . main | xargs seq 1 | sed 's/^/m/' ;;
+*branch=main*) seq 0 {len(main) - 1} ;;
 *head_sha=head*) echo here ;;
-*/runs/m*) n=${{2#*/runs/m}}; sed -n "${{n%%/*}}p" main ;;
-*/runs/here/*) line=$(head -n 1 here); [ "$(wc -l < here)" -gt 1 ] && sed -i.bak 1d here; [ -n "$line" ] && echo "$line" ;;
+*/runs/here/*)
+    n=$(cat turn 2>/dev/null || echo 0); [ "$n" -ge {len(here) - 1} ] || echo $((n + 1)) >turn
+    grep -q '^error' "here$n" && {{ echo '{{"status":"502"}}'; exit 1; }}
+    jq -r "$4" "here$n" ;;
+*/runs/*) [ -e flaky ] && {{ rm flaky; echo '{{"status":"502"}}'; exit 1; }}
+    n=${{2#*/runs/}}; jq -r "$4" "m${{n%%/*}}" ;;
 *) exit 1 ;;
-esac
-""", encoding="utf-8")
-    (tmp_path / "sleep").write_text("#!/bin/sh\n", encoding="utf-8")
-    for tool in (gh, tmp_path / "sleep"):
-        tool.chmod(0o755)
-    step = HOSTED_CI.split("      - name: Refuse a merge that breaks macOS\n", 1)[1]
-    result = subprocess.run(
-        ["bash", "-e", "-c", textwrap.dedent(step.split("        run: |\n", 1)[1])],
-        env={"PATH": f"{tmp_path}:/usr/bin:/bin", "RUNS": "actions", "HEAD": "head"},
-        capture_output=True, text=True, timeout=60)
+esac""")
     assert (result.returncode == 0) is merge, result.stdout + result.stderr
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the step runs in bash on an Ubuntu runner")
+@pytest.mark.parametrize(("macos", "gate", "again"), [
+    ("failure", "success", True), ("success", "failure", True), ("success", "success", False),
+    ("failure", "failure", False), ("cancelled", "success", False), ("failure", None, False),
+])
+def test_a_late_macos_result_asks_the_merge_gate_again(tmp_path, macos, gate, again):
+    rerun = (ROOT / ".github" / "workflows" / "rerun-lost-runners.yml").read_text(encoding="utf-8")
+    result = _bash_with_fake_gh(
+        tmp_path, _step(rerun, "Ask the merge gate again when the macOS result changes its answer"),
+        {"ACTIONS": "actions", "HEAD": "head", "RESULT": macos}, f"""
+case "$*" in
+*POST*/jobs/31/rerun) touch again ;;
+*head_sha=head*) {"echo 4" if gate else "true"} ;;
+*/runs/4/jobs*) echo "31 {gate}" ;;
+*) exit 1 ;;
+esac""")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (tmp_path / "again").exists() is again
 
 
 @pytest.mark.parametrize("module_entrypoint", [False, True], ids=["console", "python-module"])
