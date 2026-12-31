@@ -53,6 +53,33 @@ with `event` and the returned `next_offset`. Context also works on metadata-only
 Pair inspection gives an agent evidence of what ran and what happened. Compare independent
 attempts before treating a match count as evidence of a recurring pattern.
 
+## Save the sessions you choose
+
+A capture takes recent sessions: up to 200, from the last 90 days at most. To save older ones,
+name them by their session ID. Their age does not matter while the log is on this machine.
+
+```sh
+aut evidence capture --session SESSION_UUID --session OTHER_SESSION_UUID
+```
+
+Any tool that searches your agent history can supply the IDs. For example,
+[Funes](https://github.com/huggingface/funes) prints one after `get` in each result. AUT does not
+need or call it.
+
+```sh
+funes recall "database migration failed halfway" --oneline
+aut evidence capture --session ID_FROM_THE_RESULT
+```
+
+The report lists each session it did not save under `not_saved`, with the reason. If it saved
+none, the command fails and prints the reasons. Sub-agent sessions and Cursor chats started by
+`aut cursor-run` are not saved. A session that is still active needs a later try or a lower `--idle-s`.
+`--session` ignores `--days` and `--limit`, and cannot be combined with `--project`. It also reads
+compressed Codex logs, which needs the `zstd` command. A session can have two logs that differ, such as a copy in another
+profile. AUT saves both and marks them as ambiguous. For a log over 16 MiB, AUT keeps the most
+recent part; raise the budget with `--max-mib`. Named sessions stay on this machine: run
+`aut evidence --audit AUDIT_ID observe` to send them to a configured receiver.
+
 ## List, grep, and read captured evidence
 
 Use these commands the way you use a directory listing, a literal grep, and a file read.
@@ -450,7 +477,7 @@ With a destination configured, `aut evidence capture` sends the new audit with
 redacted content by default. Set `AUT_SESSION_OBSERVABILITY=metadata` for event
 references and coverage, `full` for available raw session text, or `off` to stop
 delivery. Use `capture --no-observe` to keep a single capture local. A capture or
-bundle can further restrict what is sent. Redaction masks recognized patterns.
+bundle can further restrict what is sent. A capture with `--session` is never sent on its own. Redaction masks recognized patterns.
 Review the content policy and the receiver's retention before sharing private work.
 
 A delivery failure appears in the capture's JSON as `observability.status=failed`.

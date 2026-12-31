@@ -50,7 +50,7 @@ other command refuses it.
 | `aut label teach --task T --n N [--budget-usd X] [--days D]` | teacher (silver) labels for a stratified sample of up to N units (default spend cap 5 USD, window 90 days) | same, plus `claude` on `PATH` |
 | `aut label review [--task T] [--days D]` | answer gold labels one unit at a time on a local page | `pg_dsn` |
 | `aut improve label --rubric ID [--limit N]` | compare advisory judges with human labels on a token-protected local page; no model calls | eligible cases in the private store |
-| `aut evidence capture` | save a private session audit with available full text or redacted snapshots | local logs, no model or sink |
+| `aut evidence capture` | save a private session audit with available full text or redacted snapshots, of recent sessions or the ones named with `--session` | local logs, no model or sink |
 | `aut evidence --audit ID [--content MODE] search\|session\|event\|compare` | investigate scoped sessions and return JSON | a private audit or `--bundle PATH` |
 | `aut evidence --audit ID export PATH SESSION_ID...` | share selected sessions in a private bundle | an audit or bundle |
 | `aut evidence --audit ID mcp [--transport stdio\|http]` | offer the evidence readers as tools to an MCP client | MCP extra, a selected audit or bundle |
