@@ -149,7 +149,10 @@ jobs:
   required:
     name: CI required
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 45
+    permissions:
+      actions: read
+      contents: read
     needs: [test, test-windows, sink-sql, evidence-mcp, lint]
     if: ${{ always() }}
     steps:
@@ -164,3 +167,50 @@ jobs:
         run: |
           printf 'test=%s\ntest-windows=%s\nsink-sql=%s\nevidence-mcp=%s\nlint=%s\n' "$TEST" "$TEST_WINDOWS" "$SINK_SQL" "$EVIDENCE_MCP" "$LINT"
           test "$TEST" = success && test "$TEST_WINDOWS" = success && test "$SINK_SQL" = success && test "$EVIDENCE_MCP" = success && test "$LINT" = success
+      # macOS runs in platforms.yml, and nobody waits for a runner that GitHub does not have. But a
+      # result that is there, or on its way, counts, and rerun-lost-runners.yml starts this job again
+      # when the result comes later. While macOS is red on main, a pull request must pass there first:
+      # that lets the repair in, and nothing on top of the break.
+      - name: Refuse a merge that breaks macOS
+        if: ${{ github.event_name == 'pull_request' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUNS: repos/${{ github.repository }}/actions
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          # An answer that GitHub never gives fails this job: an error must not look like "no runner".
+          api() {
+            for _ in 1 2 3 4 5; do
+              if answer=$(gh api "$@"); then echo "$answer"; return; fi
+              sleep 5
+            done
+            return 1
+          }
+          # green, red, running or no-runner. GitHub also cancels a job that hangs until its time
+          # limit; only a job that had no runner says nothing about the code.
+          macos() {
+            api "$RUNS/runs/$1/jobs?per_page=100" --jq '
+              [.jobs[] | select(.name | contains("macos"))
+               | if .conclusion == "success" then "green"
+                 elif .status == "in_progress" then "running"
+                 elif .status != "completed" or (.conclusion == "cancelled" and (.runner_id // 0) == 0) then "no-runner"
+                 else "red" end][0] // "no-runner"'
+          }
+          main=unknown
+          ids=$(api "$RUNS/workflows/platforms.yml/runs?branch=main&event=push&status=completed&per_page=10" --jq '.workflow_runs[].id')
+          for id in $ids; do
+            main=$(macos "$id")
+            [ "$main" = no-runner ] || break
+          done
+          for ((i = 0; i < 160; i++)); do
+            id=$(api "$RUNS/workflows/platforms.yml/runs?event=pull_request&head_sha=$HEAD&per_page=1" --jq '.workflow_runs[0].id // empty')
+            here=no-runner
+            if [ -n "$id" ]; then here=$(macos "$id"); fi
+            echo "macOS on main: $main, on this pull request: $here"
+            if [ "$here" = green ]; then exit 0; fi
+            if [ "$here" = red ]; then echo "The macOS tests failed: see the Platforms run."; exit 1; fi
+            if [ "$here" = no-runner ] && [ "$main" != red ]; then exit 0; fi
+            sleep 15
+          done
+          echo "No macOS result came. This job starts again when the Platforms run ends."
+          exit 1

@@ -34,3 +34,27 @@ jobs:
           if [ "$verdict" = lost ]; then
             gh api -X POST "$RUN/rerun-failed-jobs"
           fi
+
+  # "CI required" does not wait for a macOS runner. When the macOS result comes after it and says the
+  # opposite, start that job again: it then refuses the merge, or stops refusing it.
+  gate:
+    if: ${{ github.event.workflow_run.name == 'Platforms' && github.event.workflow_run.event == 'pull_request' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Ask the merge gate again when the macOS result changes its answer
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ACTIONS: repos/${{ github.repository }}/actions
+          HEAD: ${{ github.event.workflow_run.head_sha }}
+          RESULT: ${{ github.event.workflow_run.conclusion }}
+        run: |
+          run=$(gh api "$ACTIONS/workflows/ci.yml/runs?event=pull_request&head_sha=$HEAD&status=completed&per_page=1" --jq '.workflow_runs[0].id // empty')
+          if [ -z "$run" ]; then echo "CI still runs and reads the result itself."; exit 0; fi
+          gate=$(gh api "$ACTIONS/runs/$run/jobs?per_page=100" --jq '.jobs[] | select(.name == "CI required") | "\(.id) \(.conclusion)"')
+          echo "macOS: $RESULT, CI required: $gate"
+          case "$RESULT ${gate#* }" in
+            "failure success" | "success failure") gh api -X POST "$ACTIONS/jobs/${gate% *}/rerun" ;;
+          esac
