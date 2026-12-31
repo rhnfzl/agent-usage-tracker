@@ -35,12 +35,17 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
+      # uv installs the same packages as pip, several times faster (most of all on Windows). The set is
+      # small, so a saved cache would take longer to restore than the download.
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
       # The tests write thousands of small files and SQLite commits. Windows' default temp folder is
       # on the slow C: drive; the runner's own temp folder is on the work drive, outside the checkout.
       - if: runner.os == 'Windows'
         shell: bash
         run: printf 'TEMP=%s\nTMP=%s\n' "$RUNNER_TEMP" "$RUNNER_TEMP" >> "$GITHUB_ENV"
-      - run: pip install -e ".[test]"
+      - run: uv pip install --system -e ".[test]"
       # Use a fixed worker count to leave capacity for tests that launch child processes.
       - run: pytest -q -n 3 --dist worksteal --max-worker-restart=0 --durations=15
         env:
@@ -59,13 +64,16 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - run: pip install -e ".[test]"
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+      - run: uv pip install --system -e ".[test]"
       - run: pytest -q -n 3 --dist worksteal --max-worker-restart=0 --durations=15
       - uses: actions/setup-python@v5
         if: ${{ !cancelled() }}
         with:
           python-version: "3.15"
-      - run: pip install -e ".[test]"
+      - run: uv pip install --system -e ".[test]"
         if: ${{ !cancelled() }}
       - run: pytest -q -n 3 --dist worksteal --max-worker-restart=0 --durations=15
         if: ${{ !cancelled() }}
@@ -92,7 +100,10 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - run: pip install -e ".[test,postgres]"
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+      - run: uv pip install --system -e ".[test,postgres]"
       - run: pytest -q tests/pipeline/test_sink_sql.py
       - name: compose file is valid
         working-directory: src/agent_usage_tracker/sink_stack
@@ -110,7 +121,10 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - run: pip install -e ".[test,mcp,code]"
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+      - run: uv pip install --system -e ".[test,mcp,code]"
       - run: pytest -q tests/improve/test_evidence_mcp.py
       - run: pytest -q tests/improve/test_investigation.py tests/improve/test_discovery.py tests/improve/test_session_observability.py
 
@@ -124,9 +138,12 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
       # Pinned: an unpinned linter silently changes the repo's standard when a new
       # release adds rules, turning a green build red with no code change.
-      - run: pip install ruff==0.15.11 mypy==2.4.1
+      - run: uv pip install --system ruff==0.15.11 mypy==2.4.1
       - run: ruff check .
       - run: mypy
 
