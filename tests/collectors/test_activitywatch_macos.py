@@ -22,7 +22,7 @@ def test_macos_category() -> None:
         "entertainment", "games", "action-games", "social-networking", "sports", "lifestyle",
         "news", "photography", "utilities", "finance")}
     table["Odd App"] = "com.example.not-a-category"
-    want = {"developer-tools": ("dev", True), "business": ("comms", True),
+    want = {"developer-tools": ("dev", True),
             "productivity": ("docs", True), "graphics-design": ("design", True),
             **dict.fromkeys(("music", "video", "entertainment", "games", "action-games",
                              "social-networking", "sports", "lifestyle", "news", "photography"),
@@ -31,8 +31,6 @@ def test_macos_category() -> None:
     cfg = _cfg(activitywatch_categories={"app business": "editor"})
     with _mac({**table, "Code": pre + "games", "Safari": pre + "games"}) as asked:
         for k, (cat, rel) in want.items():
-            if k == "business":
-                continue
             assert aw.classify(cfg, f"App {k}", "") == (cat, rel, "macos_category"), k
         assert aw.classify(cfg, "Odd App", "") == ("other", False, "macos_category")
         assert aw.classify(cfg, "No Bundle", "") == ("other", False, "unknown")

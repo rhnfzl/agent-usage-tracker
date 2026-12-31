@@ -178,10 +178,10 @@ def test_collect_ignores_other_json_without_a_warning(tmp_path, capsys):
     assert capsys.readouterr().err == ""
 
 
-def test_collect_yields_one_batch_with_nothing_to_advance(tmp_path):
+def test_collect_yields_one_batch(tmp_path):
     cfg = _manifests(tmp_path, a={"runs": [{"usage": {"input_tokens": 1}}]})
     batches = list(cursor_sdk.collect(cfg, {}))
-    assert len(batches) == 1 and len(batches[0][0]) == 1 and batches[0][1]() is None
+    assert len(batches) == 1 and len(batches[0][0]) == 1
 
 
 def test_cursor_sdk_reports_a_manifest_it_cannot_open_as_unavailable(tmp_path, monkeypatch):

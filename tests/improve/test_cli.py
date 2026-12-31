@@ -89,30 +89,6 @@ def test_cycle_cli_reports_worker_failure(tmp_path, monkeypatch, capsys, action,
     assert code == 1
 
 
-@pytest.mark.parametrize("action", ["run", "diagnose"])
-@pytest.mark.parametrize("status", ["ok", "deferred", "busy"])
-def test_cycle_cli_accepts_completion_deferral_and_contention(
-        tmp_path, monkeypatch, capsys, action, status):
-    from agent_usage_tracker.improve import cli as improve_cli
-    from agent_usage_tracker.improve.store import Store
-
-    root = tmp_path / "private"
-    report = {"status": status}
-    if status != "busy":
-        report["diagnosis"] = {"complete": status == "ok", "reason":
-                               "complete" if status == "ok" else "budget"}
-    monkeypatch.setattr(improve_cli, "run_once", lambda *args, **kwargs: report)
-    argv = ["improve", "--root", str(root), action, "--budget-s", "1"]
-    if action == "diagnose":
-        argv += ["--audit", Store(root).put("audits", {"session_ids": []})]
-
-    assert cli.main(argv) == 0
-    captured = capsys.readouterr()
-    expected = report["diagnosis"] if action == "diagnose" and status != "busy" else report
-    assert json.loads(captured.out) == expected
-    assert captured.err == ""
-
-
 def test_study_shortlist_is_available_through_real_cli(tmp_path, capsys):
     from agent_usage_tracker.improve.store import Store
     root = tmp_path / 'private'

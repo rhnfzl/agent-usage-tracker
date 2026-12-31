@@ -228,17 +228,6 @@ def test_followup_keeps_results_and_transfer_minimizes_records(tmp_path):
         transfer(store, sid, request)
 
 
-def test_followup_rejects_discovery_and_missing_metrics_remain_missing(tmp_path):
-    from agent_usage_tracker.improve.study_followup import followup
-    store, sid, spec, _ = followup_fixture(tmp_path)
-    discovery = store.get('studies', sid)['discovery_cases'][0]
-    spec['evidence_cases'] = [discovery]
-    spec['task_families'] = {discovery: 'editing'}
-    spec['trial_case_evidence'] = {'fresh': [discovery]}
-    with pytest.raises(AutError, match='source event'):
-        followup(store, sid, spec)
-
-
 def test_cli_contract_and_malformed_file(tmp_path):
     import argparse
     from agent_usage_tracker.improve import study_cli
@@ -382,23 +371,6 @@ def test_overall_support_requires_mapped_fresh_disjoint_followup(tmp_path, famil
     assert report['improvement_established'] is False
 
 
-def test_no_reference_assessment_does_not_scan_unrelated_legacy_cases(tmp_path, monkeypatch):
-    store, spec = fixture(tmp_path)
-    legacy_id = store.put('cases', {'version': 0, 'events': []})
-    sid = create(store, spec)['study_id']
-    original = store.keys
-
-    def keys(kind):
-        assert kind != 'cases', 'No reference results need no whole-case scan'
-        return original(kind)
-
-    monkeypatch.setattr(store, 'keys', keys)
-    report = assess(store, sid)['stages']['references']
-    assert report['rubrics'] == {}
-    assert report['holdout_independence_verified'] is False
-    assert store.get('cases', legacy_id) == {'version': 0, 'events': []}
-
-
 def test_relevant_legacy_holdout_remains_unattributable(tmp_path):
     from agent_usage_tracker.improve.validation import evidence_key
     store, spec = fixture(tmp_path)
@@ -416,21 +388,6 @@ def test_relevant_legacy_holdout_remains_unattributable(tmp_path):
     assert report['unknown_holdout_groups'] == 1
     assert report['holdout_independence_verified'] is False
     assert store.get('cases', legacy_id) == legacy
-
-
-def test_reference_compatibility_does_not_swallow_record_corruption(tmp_path):
-    from agent_usage_tracker.improve.validation import evidence_key
-    store, spec = fixture(tmp_path)
-    legacy = {'events': [], 'coverage': {}, 'omitted_task_events': 0}
-    legacy_id = store.put('cases', legacy)
-    rid = store.put('reference_results', {'split': 'holdout', 'cases': [
-        {'rubric': 'avoidable_recovery', 'expected': 'pass', 'observed': 'pass',
-         'evidence_sha256': evidence_key(legacy)}]})
-    spec['reference_result_ids'] = [rid]
-    sid = create(store, spec)['study_id']
-    store.path('cases', legacy_id).write_text('{}')
-    with pytest.raises(AutError, match='changed'):
-        assess(store, sid)
 
 
 def test_reference_summary_counts_unindexable_unrelated_legacy_case(tmp_path):

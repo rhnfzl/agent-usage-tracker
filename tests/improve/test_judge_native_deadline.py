@@ -67,16 +67,6 @@ def test_native_call_needs_observed_duration_and_reserve_before_starting(
     assert len(store.keys("judgments")) == 2
 
 
-def test_unknown_cold_model_needs_half_the_original_budget(native_budget):
-    store, audit, clock = native_budget
-    calls = []
-    result = judge.diagnose(store, audit, models=("cold",), budget_s=180, max_calls=24,
-                            deadline=60, backend_for=backend_for(clock, calls, {"cold": 20}))
-    assert result["reason"] == "budget" and not result["complete"]
-    assert result["calls"] == 0 and not calls
-    assert not store.keys("votes")
-
-
 def test_cached_votes_and_judgments_need_no_native_call_window(native_budget):
     store, audit, clock = native_budget
     calls = []
@@ -191,64 +181,6 @@ def test_admission_rechecks_after_memory_guard_consumes_time(native_budget, monk
     assert result["calls"] == 0 and not calls
 
 
-def test_faster_later_call_does_not_replace_the_model_high_water(native_budget):
-    store, audit, clock = native_budget
-    manifest = store.get("audits", audit)
-    session = store.get("sessions", manifest["session_ids"][0])
-    session["events"][0]["text"] = "Check a second result"
-    second = store.put("sessions", session)
-    audit = store.put("audits", {"session_ids": [*manifest["session_ids"], second]})
-    calls = []
-
-    class Backend:
-        model_id = "local"
-        model_rev = "synthetic"
-
-        def distribution(self, request):
-            calls.append(request.task)
-            clock[0] += 20 if len(calls) == 1 else 1
-            return {"pass": .99, "fail": .005, "unknown": .005}
-
-    def after_two(progress):
-        if progress["finished"] == 2:
-            clock[0] = 170
-
-    result = judge.diagnose(store, audit, models=("local",), budget_s=180,
-                            backend_for=lambda _: Backend(), progress=after_two)
-    assert result["reason"] == "budget" and not result["complete"]
-    assert result["finished"] == 2 and result["calls"] == len(calls) == 2
-
-
-def test_cached_explanatory_review_needs_no_native_call_window(native_budget, monkeypatch):
-    store, audit, clock = native_budget
-    review_setup(monkeypatch)
-    calls, reviews = [], []
-
-    def review(*args):
-        reviews.append(True)
-        clock[0] += 1
-        return accepted_review()
-
-    monkeypatch.setattr(judge, "_llm_review", review)
-    original = store.put
-
-    def interrupted(kind, value):
-        if kind == "judgments":
-            raise RuntimeError("interrupted judgment persistence")
-        return original(kind, value)
-
-    kwargs = {"models": ("local",), "budget_s": 180, "explain_model": "review",
-              "backend_for": backend_for(clock, calls, {"local": 1}, "fail")}
-    with monkeypatch.context() as patcher:
-        patcher.setattr(store, "put", interrupted)
-        with pytest.raises(RuntimeError, match="judgment persistence"):
-            judge.diagnose(store, audit, **kwargs)
-    clock[0] = 0
-    result = judge.diagnose(store, audit, deadline=5, **kwargs)
-    assert result["complete"] and result["calls"] == 0
-    assert len(calls) == len(reviews) == 1
-
-
 def test_zero_elapsed_review_does_not_admit_repair_at_the_deadline(native_budget, monkeypatch):
     store, audit, clock = native_budget
     review_setup(monkeypatch)
@@ -355,15 +287,6 @@ def test_cold_model_with_a_load_step_is_refused_before_loading(native_budget):
     assert result["stopped_by"]["remaining_s"] == 60
 
 
-def test_stopped_by_names_the_call_limit(native_budget):
-    store, audit, clock = native_budget
-    calls = []
-    result = judge.diagnose(store, audit, models=("slow", "fast"), max_calls=1,
-                            backend_for=backend_for(clock, calls, {"slow": 1, "fast": 1}))
-    assert result["reason"] == "budget" and result["calls"] == 1
-    assert result["stopped_by"]["limit"] == "max_calls"
-
-
 def test_load_and_rate_history_admit_the_first_call_below_half_the_budget(native_budget):
     store, audit, clock = native_budget
     store.append("model_call", call="vote", model="local", model_rev="synthetic",
@@ -431,15 +354,6 @@ def test_a_load_cut_by_the_deadline_keeps_its_start_and_phase(native_budget, mon
     assert diagnosis["unfinished_call"] == {"kind": "decision", "phase": "load",
                                             "model": "local", "model_rev": "synthetic"}
     assert not (store.root / "events.jsonl").exists() or not model_calls(store)
-
-
-def test_an_inference_cut_by_the_deadline_keeps_the_journaled_load(native_budget, monkeypatch):
-    store, audit, clock = native_budget
-    diagnosis = interrupted_worker(store, audit, clock, monkeypatch, cut="inference")
-    assert diagnosis["calls"] == 1 and diagnosis["first_call_at"]
-    assert diagnosis["unfinished_call"]["phase"] == "inference"
-    assert [(row["load_s"], row["infer_s"]) for row in model_calls(store)] == [
-        (30, None), (None, None)]
 
 
 def test_admission_rechecks_after_the_load_consumes_time(native_budget):

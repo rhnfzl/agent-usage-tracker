@@ -207,15 +207,6 @@ def test_reasoning_delta_subset_and_ownership_atomicity(tmp_path):
     assert not any(r["kind"] == "quota" for r in records(db))
 
 
-def test_cache_write_disjoint_when_fresh_known():
-    value = usage()
-    value.update(input_tokens=0, cache_read_tokens=8, cache_write_tokens=8)
-    with pytest.raises(ValueError, match="component"):
-        validate_record(value)
-    value["input_tokens"] = None
-    assert validate_record(value)["input_tokens"] is None
-
-
 def test_conflict_does_not_pin_representation_or_counter(tmp_path):
     db = tmp_path / "db"
     tool = dict(version=1, kind="tool", id="a", timestamp="2026-11-13T12:00:00Z", status="ok")

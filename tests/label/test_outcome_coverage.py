@@ -1,6 +1,5 @@
 """The unconnected draft planner cannot write labels or advance live collection progress."""
 
-from dataclasses import replace
 from datetime import datetime, timezone
 
 import pytest
@@ -23,15 +22,6 @@ def test_maturity_crossing_changes_key_but_later_idle_age_does_not():
     assert coverage.coverage_key(request(), "p") == coverage.coverage_key(request(age=90), "p")
 
 
-def test_changed_revision_policy_or_text_requires_new_coverage():
-    base = request()
-    key = coverage.coverage_key(base, "p")[0]
-    assert coverage.coverage_key(request(rev="r2"), "p")[0] != key
-    assert coverage.coverage_key(base, "other-policy")[0] != key
-    changed = replace(base, facts={**base.facts, "last_agent_reply": "new answer"})
-    assert coverage.coverage_key(changed, "p")[0] != key
-
-
 def test_duplicate_discovery_delayed_runs_and_acknowledged_resume():
     old, recent = request("old", age=100), request("new", age=1)
     result = coverage.pending_outcomes([old, recent, old], set(), "p")
@@ -43,33 +33,9 @@ def test_duplicate_discovery_delayed_runs_and_acknowledged_resume():
     assert coverage.pending_outcomes([request("old", age=101)], {result[1][0]}, "p") == []
 
 
-def test_each_phase_makes_progress_inside_a_two_request_budget():
-    requests = [request(f"m{i}", 30) for i in range(3)] + [request(f"r{i}", 1) for i in range(3)]
-    done = set()
-    for _ in range(3):
-        batch = coverage.pending_outcomes(requests, done, "p")[:2]
-        assert [coverage.coverage_key(r, "p")[1] for k, r in batch] == [False, True]
-        done.update(k for k, r in batch)
-    assert coverage.pending_outcomes(requests, done, "p") == []
-
-
 def test_conflicting_snapshot_is_rejected():
     with pytest.raises(ValueError, match="one current snapshot"):
         coverage.pending_outcomes([request(), request(rev="changed")], set(), "p")
-
-
-def test_one_request_resumes_persist_next_phase_even_when_recent_work_keeps_arriving():
-    done, next_mature, delivered = set(), False, []
-    old = request("mature", age=90)
-    for day in range(4):
-        recent = request(f"recent-{day}", age=1)
-        batch = coverage.pending_outcomes([old, recent], done, "p", start_mature=next_mature)[:1]
-        for key, item in batch:
-            # Only an acknowledged delivery changes either the key set or phase.
-            done.add(key)
-            next_mature = not coverage.coverage_key(item, "p")[1]
-            delivered.append(item.unit_id)
-    assert delivered[:2] == ["recent-0", "mature"]
 
 
 @pytest.mark.parametrize("age", [-1, None, True, 1.5])

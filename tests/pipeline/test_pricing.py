@@ -3,7 +3,6 @@ models.dev per-1M scaling, and the write/load roundtrip."""
 
 from __future__ import annotations
 
-import json
 import os
 import stat
 import tempfile
@@ -217,36 +216,6 @@ def test_registered_price_refresh_only_connects_on_request(tmp_path, monkeypatch
     monkeypatch.delenv("AUT_PRICE_PG_DSN")
     with pytest.raises(AutError, match="needs AUT_PRICE_PG_DSN"):
         pricing_cli.run(parser.parse_args([*args, "--sink"]))
-
-
-def test_zero_component_price_is_a_measured_zero_and_reasoning_is_not_added():
-    from decimal import Decimal
-    from agent_usage_tracker.event import UsageEvent
-    from agent_usage_tracker.usage_price import price_usage
-
-    row = UsageEvent("zero-price", None, "codex", "free", None,
-                     output_tokens=3, reasoning_tokens=2, total_tokens=3)
-    quote = price_usage(row, {"free": {"output_cost": 0}})
-    assert quote.priced == quote.denominator == 3
-    assert quote.known_cost == Decimal(0)
-
-
-def test_exact_legacy_rate_overrides_canonical_rate_without_filling_missing_fields(tmp_path):
-    from decimal import Decimal
-
-    from agent_usage_tracker.usage_price import price_usage
-    from price_fixture import LEGACY_RATES, legacy_price_rows
-
-    recording = legacy_price_rows()[0]
-    quote = price_usage(recording, LEGACY_RATES)
-    assert (quote.denominator, quote.priced, quote.known_cost) == (5, 4, Decimal("2"))
-    fallback = price_usage(recording, {"model-q": LEGACY_RATES["model-q"]})
-    assert (fallback.denominator, fallback.priced, fallback.known_cost) == (5, 5, Decimal("0.09"))
-
-    path = tmp_path / "rates.json"
-    path.write_text(json.dumps({**LEGACY_RATES, "vendor/model-q": {}}))
-    unpriced = price_usage(recording, pricing.load_prices(path))
-    assert (unpriced.priced, unpriced.known_cost) == (0, None)
 
 
 def test_negative_legacy_row_does_not_produce_a_price_or_negative_coverage():

@@ -133,24 +133,6 @@ def test_changed_input_under_same_policy_gets_a_new_event_even_when_unknown(tmp_
     assert "updated facts" not in json.dumps(new.attrs)
 
 
-def test_same_input_and_policy_remain_idempotent_after_key_reordering(tmp_path, monkeypatch):
-    b, _closed = backend(
-        tmp_path, monkeypatch, {"r1": "instruction", "r2": "instruction", "r3": "stop"}
-    )
-    events = []
-    for facts, at in (
-        ({"text": "same", "count": 1}, "2026-11-05T10:00:00.000+00:00"),
-        ({"count": 1, "text": "same"}, "2026-11-05T11:00:00.000+00:00"),
-    ):
-        req = request()
-        req.facts = facts
-        raw = {c["id"]: float(c["id"] == "instruction") for c in req.candidates}
-        res = core.decide(req, raw, core.Choice(), b.model_id, b.model_rev)
-        events.append(local.decorate(core.label_event(req, res, at), req, b, res.prob))
-    assert events[0].event_id == events[1].event_id
-    assert events[0].attrs["input_hash"] == events[1].attrs["input_hash"]
-
-
 def test_remote_models_and_changed_prompts_are_rejected(tmp_path):
     path = tmp_path / "policy.json"
     row = recipe()

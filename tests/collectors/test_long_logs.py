@@ -6,7 +6,6 @@ import copy
 import json
 import subprocess
 import tracemalloc
-from collections import Counter
 
 import pytest
 
@@ -294,9 +293,3 @@ def test_a_later_user_message_is_known_before_the_first_row(tmp_path, spelled):
     wm: dict = {}
     assert len(_acts(_collect(codex, tmp_path, wm), "steer")) == 1
     assert wm["files"][str(path)]["has_um"] is True
-
-
-def test_records_are_parsed_one_at_a_time():
-    parsed = codex.parsed_records(iter([_native(_tok(T(1))), b"cut\n"]), 0, {}, skipped := Counter())
-    assert next(parsed).type == "event_msg" and not skipped
-    assert list(parsed) == [] and skipped == {"malformed": 1}

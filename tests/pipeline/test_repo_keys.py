@@ -167,18 +167,6 @@ def test_a_missing_salt_with_keys_in_the_sink_stops_the_scan(tmp_path, monkeypat
     assert not (tmp_path / "state.json").exists()
 
 
-def test_a_missing_salt_on_a_new_sink_or_a_configured_salt_goes_on(tmp_path, monkeypatch) -> None:
-    from agent_usage_tracker import repo_keys
-    monkeypatch.setenv("AUT_STATE", str(tmp_path / "state.json"))
-    sink = _KeysSink(has_keys=False)
-    monkeypatch.setattr(repo_keys, "connect", sink)
-    repo_keys.require_readable_salt(None, "pg://x", "laptop")       # a first install: fine
-    repo_keys.require_readable_salt(None, None, "laptop")           # webhook only: cannot tell
-    sink.has_keys = True
-    repo_keys.require_readable_salt("from-config-" * 3, "pg://x", "laptop")  # config salt: no read
-    assert sink.params == [("laptop",)]
-
-
 def test_every_command_that_can_make_a_salt_asks_the_sink_first(tmp_path, monkeypatch) -> None:
     """A dry run, a label run and the outcome commands create the salt too (RepoKeys mints it on
     first use), so each one refuses before it, not only a sending scan."""

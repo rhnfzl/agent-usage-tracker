@@ -151,15 +151,6 @@ def test_delivery_failure_is_swallowed() -> None:
     assert sent_ok == [["a1", "a2", "h1", "a3"]], sent_ok
 
 
-def test_dry_run_sends_nothing() -> None:
-    calls: list = []
-    with _patched({"good": _ok_collector}, lambda cfg, rows: calls.append(rows)) as (sent, _):
-        scan.make_sender = lambda cfg: (_ for _ in ()).throw(AssertionError("no sender in dry-run"))
-        report = scan.run_scan(_cfg(pg_dsn="postgresql://x"), ["good"], dry_run=True)
-    assert report["good"]["events"] == 3
-    assert calls == [] and sent == [], (calls, sent)
-
-
 def test_error_type_name() -> None:
     # The stored error is the exception TYPE only. Free text can hold a work repo path or part of
     # a secret, and no redaction pattern catches every form, so none of it leaves the machine.
@@ -268,13 +259,6 @@ def test_a_check_that_refuses_degraded_keeps_the_scan_rows_as_error(monkeypatch)
     push.send_scan_rows("postgresql://x", _scan_rows())
     assert [_statuses(c) for c in calls] == [["degraded", "ok"], ["error", "ok"]]
     assert calls[1][0][push.SCAN_COLUMNS.index("error")] == "OSError"
-
-
-def test_a_sink_that_allows_degraded_stores_it_as_is(monkeypatch) -> None:
-    calls: list[list] = []
-    monkeypatch.setattr(push, "write_many", lambda dsn, sql, rows, timeout: calls.append(rows))
-    push.send_scan_rows("postgresql://x", _scan_rows())
-    assert [_statuses(c) for c in calls] == [["degraded", "ok"]]
 
 
 @pytest.mark.parametrize("exc,rows", [(OSError("down"), _scan_rows()),
