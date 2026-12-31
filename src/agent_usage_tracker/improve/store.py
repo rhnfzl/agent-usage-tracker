@@ -11,7 +11,7 @@ import subprocess
 import time
 from _thread import start_new_thread
 from collections import Counter
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from functools import lru_cache, partial
@@ -222,19 +222,52 @@ def _save_session(store: Store, evidence: dict[str, Any]) -> str:
     return store.put("sessions", evidence)
 
 
+_UUID_END = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$", re.IGNORECASE)
+
+
+def _native_id(name: str) -> str | None:
+    """The session UUID that ends a log's file name. Tools print the id with different prefixes."""
+    found = _UUID_END.search(name.removesuffix(".zst").removesuffix(".jsonl"))
+    return found[0].lower() if found else None
+
+
+def _all_codex_files(home: Path) -> list[str]:
+    return [*codex.session_files(home), *codex.archive_files(home)]
+
+
 def audit(store: Store, home: Path, *, days: int = 7, limit: int = 40,
           project: Path | None = None, idle_s: int = 120,
           since_epoch: float | None = None, max_bytes: int = BYTE_LIMIT,
-          capture_full: bool = False) -> dict[str, Any]:
-    if not 1 <= days <= 90 or not 1 <= limit <= 200 or idle_s < 0:
+          capture_full: bool = False, session_ids: Sequence[str] = ()) -> dict[str, Any]:
+    """Freeze recent sessions, or only the main sessions named by their native ids, of any age."""
+    if session_ids and project:
+        raise AutError("evidence: choose sessions by id or by project, not both")
+    session_ids = list({_native_id(asked) or asked: asked for asked in session_ids}.values())
+    if len(session_ids) > 200:
+        raise AutError("evidence: choose at most 200 sessions")
+    if not session_ids and (not 1 <= days <= 90 or not 1 <= limit <= 200) or idle_s < 0:
         raise AutError("improve: days must be 1..90 and session limit 1..200")
     now = time.time()
-    since = since_epoch if since_epoch is not None else now - days * 86400
+    since = since_epoch if since_epoch is not None else 0. if session_ids else now - days * 86400
+    # What the caller asked for, by native id, and why each one is not saved (yet).
+    wanted = {_native_id(asked): asked for asked in session_ids}
+    not_saved = {asked: "no log that AUT can read on this machine" if _native_id(asked) else
+                 "not a main session id; sub-agent chats are not saved" for asked in session_ids}
     files: list[tuple[float, str, Path]] = []
     counts: Counter[str] = Counter()
-    native_sources = (("claude_code", claude_code.main_session_files),
-                      ("codex", codex.session_files), ("pi", pi.session_files),
-                      ("cursor_cli", cursor_cli.chat_stores))
+    native_sources: tuple[tuple[str, Callable[[Path], list[str]]], ...] = (
+        ("claude_code", claude_code.main_session_files),
+        ("codex", _all_codex_files if session_ids else codex.session_files),
+        ("pi", pi.session_files), ("cursor_cli", cursor_cli.chat_stores))
+
+    def asked_for(agent: str, path: Path) -> str | None:
+        return wanted.get(_native_id(path.parent.name if agent == "cursor_cli" else path.name) or "")
+
+    def skip(count: str, reason: str, agent: str, source: Path | dict[str, Any]) -> None:
+        counts[count] += 1
+        if isinstance(source, Path) and (asked := asked_for(agent, source)) in not_saved:
+            not_saved[asked] = reason
+
     for agent, discover in native_sources:
         try:
             discovered = discover(home)
@@ -243,17 +276,21 @@ def audit(store: Store, home: Path, *, days: int = 7, limit: int = 40,
             continue
         for name in discovered:
             path = Path(name)
+            if session_ids and not asked_for(agent, path):
+                continue
             try:
                 stamp = path.stat().st_mtime
                 if agent == "cursor_cli":
                     stamp = max(stamp, cursor_cli._mtime(str(path)))
                 if stamp >= since:
                     if stamp > now - idle_s:
-                        counts["active_sources"] += 1
+                        skip("active_sources", "still active; try again later or lower --idle-s", agent, path)
                     else:
                         files.append((stamp, agent, path))
             except OSError:
-                counts["unreadable_sources"] += 1
+                skip("unreadable_sources", "the log could not be read", agent, path)
+    if session_ids:
+        limit = max(1, len(files))
     sessions: list[str] = []
     imports = codex.imported_until(home)
     turn_revision = partial(lookup_turn_revision, store) if (store.root / RECORD_KIND).is_dir() else None
@@ -271,7 +308,8 @@ def audit(store: Store, home: Path, *, days: int = 7, limit: int = 40,
         path = Path(cwd)
         return path.is_absolute() and project_identity(path) == project_repo
 
-    t3_rows, t3_counts = t3.snapshots(home, since=since, limit=limit,
+    # T3 threads hold their own ids; a chosen id names the native log.
+    t3_rows, t3_counts = ([], Counter()) if session_ids else t3.snapshots(home, since=since, limit=limit,
                                     idle_s=idle_s, max_bytes=max_bytes, capture_full=capture_full,
                                     workspace_allowed=matches_workspace if project else None)
     counts.update(t3_counts)
@@ -309,19 +347,21 @@ def audit(store: Store, home: Path, *, days: int = 7, limit: int = 40,
                 evidence = cursor_evidence.read(candidate, since, max_bytes, capture_full=capture_full)
             else:
                 evidence = read_session(candidate, agent, max_bytes=max_bytes, since_epoch=since,
-                                        imports=imports, exclude_automated=True, recent=True,
+                                        imports=imports, exclude_automated=not session_ids, recent=True,
                                         capture_full=capture_full,
                                         workspace_allowed=matches_workspace if project else None,
                                         track_native_items=agent == "codex" and bool(mirrors),
                                         turn_revision=turn_revision)
         except (OSError, ValueError, TypeError, OverflowError, sqlite3.DatabaseError, AutError):
-            counts["unreadable_sources"] += 1
+            skip("unreadable_sources", "the log could not be read" + (
+                "; a .zst log needs zstd" if str(candidate).endswith(".zst") else ""), agent, candidate)
             continue
         if evidence is None:
-            counts["automated_sources"] += 1
+            skip("automated_sources", "a sub-agent or automated chat; those are not saved", agent, candidate)
             continue
-        if evidence["origin"] in {"subagent", "automated"}:
-            counts["automated_sources"] += 1
+        # A chosen session may have been started by an app; the recent-work sample leaves those out.
+        if evidence["origin"] == "subagent" or evidence["origin"] == "automated" and not session_ids:
+            skip("automated_sources", "a sub-agent chat; those are not saved", agent, candidate)
             continue
         workspaces = evidence.pop("observed_workspaces", []) or [evidence["cwd"]]
         if project and any(not matches_workspace(cwd) for cwd in workspaces):
@@ -353,7 +393,9 @@ def audit(store: Store, home: Path, *, days: int = 7, limit: int = 40,
             counts["t3_native_mirrors"] += 1
             continue
         if not evidence["events"]:
-            counts["no_recent_evidence"] += 1
+            skip("no_recent_evidence", "imported from another agent; save the original session"
+                 if evidence["coverage"].get("imported_records") else "AUT found no messages of this session in the log",
+                 agent, candidate)
             continue
         evidence.pop("native_item_turns", None)
         source = (agent, evidence["source"]["sha256"])
@@ -369,6 +411,8 @@ def audit(store: Store, home: Path, *, days: int = 7, limit: int = 40,
         identities[identity] = source[1]
         key = _save_session(store, evidence)
         sessions.append(key)
+        if isinstance(candidate, Path):
+            not_saved.pop(asked_for(agent, candidate) or "", None)
         if agent == "t3":
             mirrors.update((tuple(pair), key) for pair in evidence.get("native_sessions", []))
         copies.setdefault(identity, []).append(key)
@@ -398,13 +442,17 @@ def audit(store: Store, home: Path, *, days: int = 7, limit: int = 40,
             updated = store.put("sessions", row)
             sessions[index] = updated
             copies["t3", row["session_id"]] = [updated]
+    if session_ids and not sessions:
+        raise AutError("evidence: saved nothing. " + "; ".join(
+            f"{asked}: {reason}" for asked, reason in not_saved.items()))
     ambiguous = sorted(key for group in copies.values() if len(group) > 1 for key in group)
     counts["complete_sessions"] = sum(store.get("sessions", key)["coverage"]["complete"]
                                      and key not in ambiguous for key in sessions)
     manifest = {"version": 4, "session_ids": sorted(sessions),
                 "ambiguous_session_ids": ambiguous, "coverage": dict(counts),
                 "project": str(project.resolve()) if project else None,
-                "source_policy": {"days": days, "limit": limit, "max_bytes": max_bytes,
+                "source_policy": {**({"session_ids": sorted(session_ids)} if session_ids else
+                                     {"days": days, "limit": limit}), "max_bytes": max_bytes,
                                   "idle_s": idle_s, "agents": ["t3", *(name for name, _ in native_sources)],
                                   "additional_native_reads": 2 * limit,
                                   "preference": "T3 app thread before native provider mirrors"}}
@@ -412,4 +460,5 @@ def audit(store: Store, home: Path, *, days: int = 7, limit: int = 40,
         manifest["supplemental_session_ids"] = sorted(supplemental_sessions)
     key = store.put("audits", manifest)
     store.append("audit", audit_id=key, sessions=len(sessions), coverage=dict(counts))
-    return {"audit_id": key, "sessions": len(sessions), **counts}
+    return {"audit_id": key, "sessions": len(sessions), **counts,
+            **({"not_saved": not_saved} if not_saved else {})}
