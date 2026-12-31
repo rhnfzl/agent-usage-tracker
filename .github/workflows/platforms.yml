@@ -1,8 +1,10 @@
 name: Platforms
 
 # macOS runners queue for minutes, and GitHub cancels a job that gets none in 15 minutes
-# (rerun-lost-runners.yml starts it again). So a pull request shows this result but can merge without
-# it. A release cannot: release.yml runs this workflow on the tag before it publishes.
+# (rerun-lost-runners.yml starts it again). So a pull request does not wait for a runner. A result
+# that is there still counts: "CI required" in ci.yml refuses a red one, and every pull request that
+# has not passed here while main is red. A release always waits: release.yml runs this workflow on
+# the tag before it publishes.
 on:
   pull_request:
   push:

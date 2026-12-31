@@ -101,6 +101,45 @@ def test_main_lookup_skips_only_for_the_tree_a_green_pull_request_run_tested(tmp
     assert output.read_text(encoding="utf-8") == f"same={same}\n"
 
 
+@pytest.mark.skipif(os.name == "nt", reason="the gate runs in bash on an Ubuntu runner")
+@pytest.mark.parametrize(("main", "here", "merge"), [
+    ("completed success", ["queued -"], True),
+    ("completed success", ["in_progress -", "completed success"], True),
+    ("completed success", ["in_progress -", "completed failure"], False),
+    ("completed success", ["completed failure"], False),
+    ("completed success", ["completed cancelled"], True),
+    ("", [""], True),
+    ("completed failure", ["queued -", "in_progress -", "completed success"], True),
+    ("completed failure", ["queued -", "completed cancelled", "queued -"], False),
+    ("completed cancelled\ncompleted failure", ["queued -"], False),
+], ids=["no-runner", "waits-green", "waits-red", "red", "lost-runner", "api-error", "repairs-main",
+        "main-red", "main-red-before-a-lost-runner"])
+def test_a_red_macos_result_stops_a_merge_but_a_missing_runner_does_not(tmp_path, main, here, merge):
+    """`main` holds the last runs on main, newest first; `here` what this pull request's run says next."""
+    (tmp_path / "main").write_text(main + "\n", encoding="utf-8")
+    (tmp_path / "here").write_text("\n".join(here) + "\n", encoding="utf-8")
+    gh = tmp_path / "gh"
+    gh.write_text(f"""#!/bin/sh
+cd '{tmp_path}'
+case "$2" in
+*branch=main*) [ -s main ] && grep -c . main | xargs seq 1 | sed 's/^/m/' ;;
+*head_sha=head*) echo here ;;
+*/runs/m*) n=${{2#*/runs/m}}; sed -n "${{n%%/*}}p" main ;;
+*/runs/here/*) line=$(head -n 1 here); [ "$(wc -l < here)" -gt 1 ] && sed -i.bak 1d here; [ -n "$line" ] && echo "$line" ;;
+*) exit 1 ;;
+esac
+""", encoding="utf-8")
+    (tmp_path / "sleep").write_text("#!/bin/sh\n", encoding="utf-8")
+    for tool in (gh, tmp_path / "sleep"):
+        tool.chmod(0o755)
+    step = HOSTED_CI.split("      - name: Refuse a merge that breaks macOS\n", 1)[1]
+    result = subprocess.run(
+        ["bash", "-e", "-c", textwrap.dedent(step.split("        run: |\n", 1)[1])],
+        env={"PATH": f"{tmp_path}:/usr/bin:/bin", "RUNS": "actions", "HEAD": "head"},
+        capture_output=True, text=True, timeout=60)
+    assert (result.returncode == 0) is merge, result.stdout + result.stderr
+
+
 @pytest.mark.parametrize("module_entrypoint", [False, True], ids=["console", "python-module"])
 def test_pytest_entrypoint_preserves_ci_collection(module_entrypoint):
     console = shutil.which("pytest", path=sysconfig.get_path("scripts"))

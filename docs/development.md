@@ -30,7 +30,7 @@ uv run --no-sync pytest -q -n 3 --dist worksteal --max-worker-restart=0 --durati
 ```
 
 The [CI workflow](../.github/workflows/ci.yml) defines the hosted checks. The `CI required` check passes once all of them succeed.
-macOS runs in the separate [Platforms workflow](../.github/workflows/platforms.yml), because GitHub often has no free macOS runner for minutes. It also runs Windows on Python 3.12 to 3.14 after each merge; a pull request tests Windows on 3.11 and 3.15 only. A pull request shows the macOS result but does not wait for it; a release does, and publishes nothing until it passes. If it fails after the merge, fix `main` before the next release.
+macOS runs in the separate [Platforms workflow](../.github/workflows/platforms.yml), because GitHub often has no free macOS runner for minutes. It also runs Windows on Python 3.12 to 3.14 after each merge; a pull request tests Windows on 3.11 and 3.15 only. A pull request does not wait for a macOS runner. If its macOS tests already run when the other checks end, `CI required` waits for them, and a failure blocks the merge. A pull request that gets no runner can merge, so a macOS bug can still reach `main`. Then `CI required` lets through only a pull request whose own macOS tests passed, until `main` is green again. A release always waits, and publishes nothing until every platform passes.
 In GitHub's branch protection for `main`, require a pull request and the `CI required` check from GitHub Actions.
 Require branches to be up to date before merging, and apply the rule to administrators.
 After a merge, [CI on main](../.github/workflows/main.yml) checks whether the pull request run already tested exactly the files that landed.
