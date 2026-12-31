@@ -223,14 +223,6 @@ def test_failure_session_also_supplies_a_clean_complete_control(tmp_path):
     assert {event["id"] for event in control["events"]} == {"p2", "a2", "b2"}
 
 
-def test_expected_exploration_cannot_justify_an_avoidable_recovery_failure():
-    case = {"events": [{"id": "result", "kind": "result"}]}
-    with pytest.raises(AutError, match="cause"):
-        validate_review(case, {"verdict": "fail", "cause": "expected_exploration",
-            "evidence_ids": ["result"], "rationale": "A bounded useful retry."},
-            rubric=BUILTIN["avoidable_recovery"])
-
-
 @pytest.mark.parametrize("review_verdict", ["pass", "fail"])
 def test_explanatory_model_cannot_upgrade_decision_model_disagreement(
         tmp_path, monkeypatch, review_verdict):

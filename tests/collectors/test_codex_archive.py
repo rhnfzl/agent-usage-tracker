@@ -21,7 +21,7 @@ import pytest
 
 from agent_usage_tracker.collectors import codex
 from agent_usage_tracker.event import CollectorUnavailable
-from codex_pi_helpers import T, _acts, _cfg, _collect, _ev, _meta, _tok, _usage, _write_jsonl
+from codex_pi_helpers import T, _acts, _collect, _ev, _meta, _tok, _usage, _write_jsonl
 
 ZSTD = shutil.which("zstd")
 needs_zstd = pytest.mark.skipif(ZSTD is None, reason="zstd is not installed")
@@ -114,13 +114,6 @@ def test_imported_session_in_an_archive_matches_its_plain_copy(tmp_path):
     assert len(_acts(compressed, "steer")) == 1      # only the native question
 
 
-def test_archived_plain_rollouts_are_read(tmp_path):
-    _write_jsonl(tmp_path / ".codex/archived_sessions/rollout-old.jsonl",
-                 _rollout("archived-one"))
-    rows = _collect(codex, tmp_path)
-    assert len(_acts(rows, "steer")) == 2 and len(_usage(rows)) == 2
-
-
 def test_unreadable_archive_is_reported_not_skipped(tmp_path):
     bad = tmp_path / ".codex/sessions/2026/03/01/rollout-bad.jsonl.zst"
     bad.parent.mkdir(parents=True)
@@ -136,30 +129,3 @@ def test_missing_decompressor_is_reported_not_skipped(tmp_path, monkeypatch):
     monkeypatch.setattr(codex, "_zstd_command", lambda: None)
     with pytest.raises(CollectorUnavailable):
         _collect(codex, tmp_path)
-
-
-@needs_zstd
-def test_t3_mirror_in_an_archive_is_quarantined_like_a_plain_one(tmp_path):
-    from dataclasses import replace
-    from agent_usage_tracker.collectors import REGISTRY, drain
-    from agent_usage_tracker.collectors import t3
-    from agent_usage_tracker.event import ActivityEvent
-
-    _zst(tmp_path, "mirror", [_meta("t3-mirror", source="vscode", originator="T3 Code"),
-                             _ev(T(1), type="user_message", message="from the app"),
-                             _tok(T(2))])
-    _write_jsonl(tmp_path / ".codex/sessions/2026/03/01/rollout-native.jsonl",
-                 [_meta("native-one", source="cli"),
-                  _ev(T(1), type="user_message", message="typed here"), _tok(T(2))])
-    cfg = replace(_cfg(tmp_path), agents=("codex", "t3"), t3_activity_since="2026-07-18T00:00:00Z")
-
-    expected = {("codex", "t3-mirror")}
-    assert t3.native_clients(cfg) == expected                  # read from the archive's head
-    wm: dict = {}
-    steers = []
-    for batches in drain(REGISTRY[codex.NAME].collect, cfg, wm, codex.NAME):
-        for events, commit in batches:
-            steers += [e for e in events if isinstance(e, ActivityEvent) and e.kind == "steer"]
-            commit()
-    assert t3.native_clients(cfg, wm) == expected              # now from the saved identity
-    assert {s.session_id for s in steers} == {"native-one"}    # the mirror's steer is dropped

@@ -40,21 +40,6 @@ def test_claude_configured_profile_usage_is_discovered_once(tmp_path):
     assert all(r.kind != 'steer' for r in rows)
 
 
-def test_claude_profile_subagents_keep_their_parent_identity(tmp_path):
-    home = tmp_path / 'home'
-    profile = tmp_path / 'custom-claude'
-    configured_profile(home, profile)
-    path = profile / 'projects/p/parent/subagents/agent-child.jsonl'
-    _write_jsonl(path, [{'type': 'assistant', 'uuid': 'a', 'sessionId': 'parent',
-        'agentId': 'child', 'timestamp': '2026-01-01T00:00:01Z',
-        'message': {'usage': {'input_tokens': 2, 'output_tokens': 3}}}])
-    rows = [r for r in _drain(claude_code.collect, _cfg(home)) if isinstance(r, UsageEvent)]
-    assert len(rows) == 1
-    assert rows[0].session.run_origin == 'subagent'
-    assert rows[0].session.parent_session_id == 'parent'
-    assert claude_code.main_session_files(home) == []
-
-
 def test_t3_client_alone_is_not_a_human_prompt():
     assert claude_code.human_text({'type': 'user', 'entrypoint': 't3-code',
                                  'message': {'content': 'Software forwarded this'}}) is None

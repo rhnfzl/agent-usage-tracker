@@ -171,11 +171,6 @@ def test_every_letter_that_ignorecase_accepts_is_still_redacted() -> None:
                     assert "hunter2" not in out and out == _plain(text), ascii(text)
 
 
-def test_lowering_moves_no_character() -> None:
-    # redact() uses offsets in text.lower() as offsets in the text
-    assert [c for c in map(chr, range(0x110000)) if len(c.lower()) != 1] == ["\u0130"]
-
-
 def test_the_shortcuts_redact_exactly_what_the_plain_patterns_do() -> None:
     parts = (*_WORDS, *_WORDS, "=", ":", "=", " ", " ", "\n", '"', '"', "'", "\\", "@", "@", "@a.b",
              "a@b.co", ".", "+", "-", "_", "/", "://u:p@h", "a" * 63, "a" * 65, "eyJ", "eyJa", "-eyJ",

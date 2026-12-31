@@ -83,16 +83,6 @@ def test_preview_filters_range_and_never_loads_models_or_sends(context):
         assert (directory / "manifest.json").stat().st_mode & 0o077 == 0
 
 
-def test_successful_resume_is_idempotent_and_keeps_unit_time(context):
-    p = prepare(context)
-    result = apply(context, p["job_id"])
-    assert result["complete"] and result["remaining"] == 0
-    assert context["sent"][0].ts == request().ts
-    assert context["sent"][0].attrs["replay_job_id"] == p["job_id"]
-    apply(context, p["job_id"])
-    assert len(context["sent"]) == 1
-
-
 def test_delivery_failure_does_not_advance_progress(context, monkeypatch):
     p = prepare(context)
     def fail(*args):

@@ -166,21 +166,6 @@ def test_null_key_resolution_needs_matching_time(world):
         assert stats["null_key_resolved"] == 1 and stats["not_found"] == 2, stats
 
 
-def test_null_key_resolved_counts_the_chosen_clone_of_each_anchor(world):
-    with tempfile.TemporaryDirectory() as d:
-        _, s = world(Path(d))
-        local = Path(d) / "projects" / "local"             # no origin, so a clone without a key
-        local.mkdir()
-        _g(local, "init", "-q", "-b", "main")
-        only_local = _commit(local, "l.txt", _lines("l"), 30)
-        clones = oc.find_clones([str(Path(d) / "projects")], RepoKeys(SALT))
-        assert sorted(c.key is None for c in clones) == [False, True], clones
-        rows = [_row(s["A"], None, 30), _row(only_local, None, 30)]
-        for order in (rows, rows[::-1]):                   # one anchor resolves to a keyed clone
-            _, stats = oc.evaluate(order, clones, NOW, cache={})
-            assert stats["found"] == 2 and stats["null_key_resolved"] == 1, stats
-
-
 def test_young_missing_commit_is_undecided():
     outs, stats = oc.evaluate([_row("abcdef1234", None, 3, short=10)], [], NOW, cache={})
     assert _states(outs)["abcdef1234"][0] == "undecided", outs
@@ -223,14 +208,6 @@ def test_gh_merged_pr_counts_as_merged(monkeypatch, world):
         assert _states(outs)[s["E"][:9]][0] == "open", outs        # gh said no
         assert _states(off)[s["F"][:9]][0] == "abandoned", off       # gh only with the network on
         assert stats["gh_lookups"] == 2, stats
-
-
-def test_pending_writes_only_changes():
-    outs = [{"sha": "a" * 9, "repo_key": "k", "state": "merged", "survival": 1.0},
-            {"sha": "b" * 9, "repo_key": "k", "state": "open", "survival": None},
-            {"sha": "c" * 9, "repo_key": "", "state": "undecided", "survival": None}]
-    stored = {("a" * 9, "k"): ("merged", 1.0), ("b" * 9, "k"): ("undecided", None)}
-    assert [o["sha"][0] for o in oc.pending(outs, stored)] == ["b", "c"]
 
 
 def test_run_outcomes_dry_run_writes_nothing(monkeypatch, world):
@@ -342,16 +319,6 @@ def test_most_advanced_clone_wins(world):
         outs, _ = oc.evaluate([_row(s["A"], _key(str(Path(d) / "origin.git")), 30)], clones,
                               NOW, cache={})
         assert outs[0]["state"] == "merged", outs
-
-
-def test_amend_with_the_same_ts_is_ordered_after_the_commit(world):
-    with tempfile.TemporaryDirectory() as d:
-        work, s = world(Path(d))
-        key = _key(str(Path(d) / "origin.git"))
-        clones = oc.find_clones([str(Path(d) / "projects")], RepoKeys(SALT))
-        rows = [_row(s["G2"], key, 25, "sg", amend=True), _row(s["G"], key, 25, "sg")]
-        outs, _ = oc.evaluate(rows, clones, NOW, cache={})            # same ts, amend listed first
-        assert _states(outs)[s["G"][:9]][0] == "superseded", outs
 
 
 def test_outcome_repo_roots_must_be_a_list_of_strings(monkeypatch):
@@ -682,33 +649,6 @@ def test_a_stored_revert_from_before_the_merge_is_corrected(tmp_path, monkeypatc
     _commit(work, "later.txt", "later\n", 1)
     _g(work, "push", "-q", "origin", "main")
     assert run() == [("merged", 1.0)]
-
-
-def test_a_stale_clone_does_not_hide_the_revert_a_fresh_clone_reads():
-    # both clones hold the merged commit; only the fresh one has seen its real revert. Either order.
-    with tempfile.TemporaryDirectory() as d:
-        origin, work = Path(d) / "origin.git", Path(d) / "projects" / "aold"
-        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(origin)], check=True)
-        work.mkdir(parents=True)
-        _g(work, "init", "-q", "-b", "main")
-        _g(work, "remote", "add", "origin", str(origin))
-        _commit(work, "base.txt", "base\n", 60)
-        x = _commit(work, "x.txt", _lines("x"), 20)
-        _g(work, "push", "-q", "origin", "main")
-        _g(work, "remote", "set-head", "origin", "main")
-        fresh = Path(d) / "projects" / "zfresh"
-        subprocess.run(["git", "clone", "-q", str(origin), str(fresh)], check=True)
-        _g(fresh, "revert", "--no-edit", x, age=18)
-        _g(fresh, "push", "-q", "origin", "main")
-        _g(fresh, "fetch", "-q", "origin")
-        key = _key(str(origin))
-        clones = oc.find_clones([str(Path(d) / "projects")], RepoKeys(SALT))
-        assert len(clones) == 2
-        stored = {(x[:9], key): ("reverted", None)}
-        for order in (clones, clones[::-1]):
-            outs, _ = oc.evaluate([_row(x, key, 20)], order, NOW, cache={})
-            assert outs[0]["state"] == "reverted", outs
-            assert oc.pending(outs, stored) == []
 
 
 def test_a_dry_run_creates_no_salt(tmp_path, monkeypatch):

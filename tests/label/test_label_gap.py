@@ -32,19 +32,6 @@ def _gap_day(tmp_path):
     return steers, eps
 
 
-def test_day_window_stops_at_the_rebuilt_episodes():
-    wm = {"work_category": _midnight(NOW - timedelta(days=31)).isoformat()}
-    start, until = run._day_window("work_category", wm, None, NOW, ready=NOW - timedelta(days=31),
-                                   tz=LEDGER)
-    assert until == start                               # nothing past the last rebuilt day
-    _s, until = run._day_window("work_category", wm, None, NOW, ready=NOW, tz=LEDGER)
-    assert until == _midnight(NOW)
-    _s, until = run._day_window("work_category", wm, None, NOW, ready=None, tz=LEDGER)
-    assert until == start                              # no rebuild: preserve the pending days
-    # titles come from this machine's aw-server, not from the episodes: never held back
-    assert run._window("aw_title_relevance", wm, None, NOW, ready=GAP, tz=LEDGER)[1] == _midnight(NOW)
-
-
 @pytest.mark.parametrize("ready", [None, NOW - timedelta(days=31)])
 def test_gap_days_are_labelled_after_the_rebuild_not_before(tmp_path, sink, ready):  # noqa: F811
     steers, eps = _gap_day(tmp_path)

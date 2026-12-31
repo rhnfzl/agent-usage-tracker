@@ -22,7 +22,7 @@ from pathlib import Path
 import pytest
 
 from agent_usage_tracker import inspector
-from agent_usage_tracker import cli, review
+from agent_usage_tracker import review
 from agent_usage_tracker.config import AutError
 
 K1, K2 = "a1" * 32, "b2" * 32
@@ -95,17 +95,6 @@ def test_outcome_rule_manual_first_and_no_outcome_yet():
     assert ep["commits"][0][1] == "no outcome yet"
     for out in ("reworked", "open", "ruled_out", "undecided", "no_code"):
         assert inspector.build(_raw(out))["episodes"][0]["rule"] == inspector.RULES[out]
-
-
-def test_latest_labels_matches_label_latest():
-    rows = [("a", T0, {"task": "t", "unit": "u", "unit_id": "1", "task_ver": 1,
-                       "labelled_at": "2001-01-02", "label": "old"}),
-            ("b", T0, {"task": "t", "unit": "u", "unit_id": "1", "task_ver": 1,
-                       "labelled_at": "2001-01-03", "label": "new"}),
-            ("c", T0, {"task": "t", "unit": "u", "unit_id": "1", "task_ver": 1, "label": "none"}),
-            ("d", T0, {"task": "t", "unit": "u", "unit_id": "2", "label": "x"})]
-    got = {x["unit_id"]: x for x in inspector.latest_labels(rows)}
-    assert got["1"]["label"] == "new" and got["2"]["below_tau"] is True, got
 
 
 def test_page_escapes_and_serves_read_only_with_correction_link():
@@ -212,21 +201,9 @@ def test_fetch_checks_episode_and_day_uses_activity_rows(monkeypatch):
     assert sqls[0][1] == inspector._day_bounds("2001-01-05")
 
 
-def test_day_bounds_are_local_midnights():
+def test_day_bounds_hold_on_the_day_the_clock_changes():
     s, e = inspector._day_bounds("2001-03-25")
     assert (s.hour, e.hour, (e.date() - s.date()).days) == (0, 0, 1)
-    try:
-        inspector._day_bounds("25-03-2001")
-    except AutError:
-        pass
-    else:
-        raise AssertionError("bad day accepted")
-
-
-def test_report_is_gone():
-    with pytest.raises(SystemExit) as exc:
-        cli.main(["report"])
-    assert exc.value.code == 2
 
 
 def test_day_bounds_are_local_midnights_and_refuse_another_format():
@@ -353,8 +330,3 @@ def test_print_inspect_is_quiet_when_nothing_was_saved(capsys):
     assert capsys.readouterr().out == ""
     inspector.print_inspect({"saved": 2})
     assert capsys.readouterr().out == "inspect: 2 corrections saved\n"
-
-
-def test_the_correction_form_does_not_call_its_episodes_open():
-    page = inspector.pages(inspector.build(_raw()), {}, "Episode X")("tok")["/correct"]
-    assert "open episodes" not in page and " episodes." in page

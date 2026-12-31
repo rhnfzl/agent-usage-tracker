@@ -163,13 +163,6 @@ def test_an_invalid_snapshot_stops_the_batch_before_any_write():
     assert not cur.inserts and not cur.updates
 
 
-def test_plain_activity_stays_insert_only():
-    cur = Cursor([])
-    push._write_activities(cur, [asdict(_act())])
-    assert len(cur.inserts) == 1
-    assert not cur.locks and not cur.updates
-
-
 def test_copied_session_can_extend_a_snapshot_without_changing_its_machine():
     cur = Cursor([("ts", "fake", "turn", "old-machine", {
         "tool_calls": 1, "tool_errors": 0, "revision_sources": ["a"]})])

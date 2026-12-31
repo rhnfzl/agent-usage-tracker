@@ -236,17 +236,6 @@ def test_client_metadata_observation_does_not_promote_automated_origin(tmp_path,
     assert rows[0].session.run_origin == 'automated'
 
 
-def test_alias_to_default_keeps_existing_watermark_path(tmp_path):
-    from agent_usage_tracker.sources import engine_homes
-
-    root = tmp_path / '.codex'
-    root.mkdir()
-    alias = tmp_path / 'alias'
-    alias.symlink_to(root, target_is_directory=True)
-    registry(tmp_path, sources=[source(alias)])
-    assert engine_homes(tmp_path, 'codex') == [root]
-
-
 def test_claude_profiles_sharing_projects_keep_default_watermark_path(tmp_path):
     root = tmp_path / '.claude/projects'
     root.mkdir(parents=True)

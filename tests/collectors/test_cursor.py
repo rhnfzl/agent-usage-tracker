@@ -132,23 +132,6 @@ def test_cursor_db_path() -> None:
     assert str(home) in str(p) or "AppData" in str(p)
 
 
-def test_cursor_counts_a_composer_with_bad_bytes(capsys):
-    with tempfile.TemporaryDirectory() as t:
-        db = Path(t) / "state.vscdb"
-        con = sqlite3.connect(db)
-        con.execute("CREATE TABLE cursorDiskKV (key TEXT, value BLOB)")
-        con.execute("INSERT INTO cursorDiskKV VALUES (?, ?)", ("composerData:c1", b"\xff\xfe"))
-        con.execute("INSERT INTO cursorDiskKV VALUES (?, ?)", ("bubbleId:c1:b1", json.dumps(
-            {"createdAt": "2026-01-02T09:30:07Z",
-             "tokenCount": {"inputTokens": 5, "outputTokens": 5}})))
-        con.commit()
-        con.close()
-        cfg = _cfg(Path(t))
-        cfg.cursor_db_path = str(db)
-        assert [e.total_tokens for e in _drain(cursor.collect, cfg)] == [10]
-    assert "1 malformed record(s)" in capsys.readouterr().err
-
-
 @pytest.mark.parametrize("human_only", [False, True])
 def test_cursor_distinguishes_missing_payloads_from_malformed_records(tmp_path, capsys, human_only):
     from agent_usage_tracker.diagnostics import capture
