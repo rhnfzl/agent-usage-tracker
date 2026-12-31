@@ -74,5 +74,5 @@ To release, raise `__version__` in `src/agent_usage_tracker/__init__.py` to a ne
 [Tag release](../.github/workflows/tag-release.yml) creates `v<version>` on the merged commit and starts
 [Release](../.github/workflows/release.yml) on that tag. The build checks that the tag matches the package version.
 Release publishes to PyPI through trusted publishing, then creates the GitHub Release for that tag.
-For a failed run, rerun the failed jobs from GitHub Actions.
+For a failed run, rerun the failed jobs from GitHub Actions. Do this also when a release got no macOS runner: GitHub starts no follow-up workflow for a release that another workflow started, so `rerun-lost-runners.yml` cannot do it.
 Use synthetic fixtures in public contributions. Keep session logs, personal labels, and private benchmarks out of commits.

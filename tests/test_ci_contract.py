@@ -53,6 +53,10 @@ def test_the_windows_parts_cover_every_test_file():
     split = re.search(r"\) % (\d+) -eq \$\{\{ matrix\.part \}\} ", HOSTED_CI)
     assert parts and split and [int(p) for p in parts[1].split(",")] == list(range(int(split[1])))
     assert "':(glob)tests/**/test_*.py'" in HOSTED_CI
+    # The parts name their files. One that pytest collects but this pattern misses would skip Windows.
+    collected = {p for d in ("evals", "src", "tests") for n in ("test_*.py", "*_test.py")
+                 for p in (ROOT / d).rglob(n)}
+    assert collected == set((ROOT / "tests").glob("**/test_*.py"))
 
 
 def test_main_push_runs_the_whole_ci_workflow_unless_the_lookup_says_same():
