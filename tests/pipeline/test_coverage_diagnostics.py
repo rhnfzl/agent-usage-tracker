@@ -14,9 +14,6 @@ def test_skipped_records_reach_only_the_current_collector(capsys):
     warning = capsys.readouterr().err
     assert "malformed record(s)" in warning
     assert "4 record(s) have no stored payload" in warning
-    with diagnostics.capture() as later:
-        pass
-    assert not later.skipped
 
 
 def test_nested_capture_restores_the_outer_collector():

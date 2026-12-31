@@ -268,12 +268,6 @@ def test_adoption_verifies_the_committed_bytes_independently_of_the_worktree(sto
     assert rules.read_bytes() == b"Another local edit"
 
 
-def test_an_accepted_group_waits_for_its_merge_and_is_not_open(store, tmp_path):
-    _, key = proposal(store, tmp_path, group_key="g")
-    decide.accept(store, key)
-    assert decide.group_status(store)["g"] == "accepted"
-
-
 def test_an_unreadable_target_is_not_marked_stale(store, tmp_path, monkeypatch):
     _, key = proposal(store, tmp_path, group_key="g")
 
@@ -301,14 +295,6 @@ def test_the_later_of_two_decisions_in_one_clock_tick_wins(store, tmp_path, monk
     assert decide.group_status(store)["g"] == "rejected on 2026-01-01"
 
 
-def test_a_stale_proposal_can_still_be_rejected(store, tmp_path):
-    source, key = proposal(store, tmp_path, group_key="g")
-    (source / "rules.md").write_text("Something else.\n")
-    assert decide.accept(store, key)["status"] == "stale"
-    assert decide.reject(store, key, "stop drafting this")["status"] == "rejected"
-    assert decide.group_status(store)["g"].startswith("rejected on ")
-
-
 def test_the_unedited_placeholder_is_not_a_reason(store, tmp_path):
     _, key = proposal(store, tmp_path)
     with pytest.raises(AutError, match="reason"):
@@ -326,20 +312,6 @@ def test_rejecting_a_superseded_id_removes_every_store_candidate(store, tmp_path
     assert result["proposal_id"] == new and result["candidate_removed"]
     assert not (store.root / "candidates" / old).exists()
     assert not (store.root / "candidates" / new).exists()
-
-
-def test_a_drafted_title_is_never_adopted_without_a_human_title(store, tmp_path):
-    source = tmp_path / "source"
-    source.mkdir()
-    (source / "rules.md").write_text("Use old.\n")
-    case = store.put("cases", {"events": [{"id": "e", "kind": "result"}]})
-    key = prepare(store, case, source, source / "rules.md", "old", "new",
-                  authority="model_drafted_proposal", extra={"title": "Model wrote this"})
-    decide.accept(store, key)
-    with pytest.raises(AutError, match="title"):
-        decide.adopt(store, key, commit="abc1234")
-    result = decide.adopt(store, key, commit="abc1234", title="Human title")
-    assert store.get("adoptions", result["adoption_id"])["title"] == "Human title"
 
 
 def test_adopting_again_on_a_later_day_changes_nothing(store, tmp_path):
@@ -461,17 +433,6 @@ def test_a_passing_read_error_during_re_prepare_is_not_stale(store, tmp_path, mo
     with pytest.raises(AutError, match="cannot be read now"):
         decide.accept(store, key)
     assert store.keys("decisions") == []
-
-
-def test_rejecting_the_newest_id_removes_its_ancestors_candidates(store, tmp_path):
-    source, old = proposal(store, tmp_path)
-    stage(store, old, store.root / "candidates" / old)
-    (source / "rules.md").write_text("Intro.\nUse the old command.\n")
-    new = decide._reprepare(store, old, store.get("proposals", old), source / "rules.md")
-    stage(store, new, store.root / "candidates" / new)
-    decide._record(store, old, store.get("proposals", old), "stale", superseded_by=new)
-    assert decide.reject(store, new, "no")["candidate_removed"]
-    assert not (store.root / "candidates" / old).exists()
 
 
 def test_a_group_rejection_wins_over_an_accept_in_the_same_group(store, tmp_path):

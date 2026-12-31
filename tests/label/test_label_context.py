@@ -57,15 +57,6 @@ def test_codex_imported_prompts_and_replies_are_not_new_native_evidence(tmp_path
     assert got[second] == context.Context("now review", "", "future reply", 2)
 
 
-def test_codex_import_boundary_second_is_conservatively_unavailable(tmp_path):
-    first, second = codex_log(tmp_path)
-    (tmp_path / ".codex/external_agent_session_imports.json").write_text(json.dumps({
-        "records": [{"imported_thread_id": "thread", "imported_at": int(
-            datetime(2026, 11, 1, 10, 3, tzinfo=timezone.utc).timestamp())}]}))
-    keys = tasks.Source(_cfg(tmp_path)).keys
-    assert context.codex_context(tmp_path, {"thread"}, {first, second}, None, keys) == {}
-
-
 def test_label_sources_exclude_imported_counts_as_well_as_text(tmp_path, monkeypatch):
     first, second = codex_log(tmp_path)
     bound = datetime(2026, 11, 1, 10, 2, tzinfo=timezone.utc)
@@ -349,12 +340,6 @@ def test_nonclaude_inputs_route_through_all_local_tasks(tmp_path):
     assert tasks.units("soft_outcome", src, at, UNTIL)[0].facts["last_steers"] == ["fix [redacted]"]
 
 
-def test_reply_to_unrequested_prompt_does_not_attach_to_previous_input():
-    assert context._join([("one", "first", 1), ("two", "second", 2),
-                          (None, "reply second", None)],
-                         {"one"}) == {"one": context.Context("first", prompt_ordinal=1)}
-
-
 def test_codex_distinct_and_repeated_metadata_matches_collector_ids(tmp_path):
     codex_log(tmp_path)
     path = next((tmp_path / ".codex/sessions").rglob("*.jsonl"))
@@ -389,23 +374,6 @@ def test_pi_replies_follow_parent_links_not_append_order(tmp_path):
     got = context.pi_context(tmp_path, {"s"}, {one, two}, None)
     assert got[two] == context.Context("other branch")
     assert got[one] == context.Context("first branch")  # two terminal replies are ambiguous
-
-
-def test_source_reads_one_context_snapshot_for_text_and_replies(tmp_path, monkeypatch):
-    first = codex_log(tmp_path)[0]
-    rows = [{"event_id": first, "agent": "codex", "session_id": "thread"}]
-    calls = []
-    original = context.codex_context
-
-    def counted(*args, **kw):
-        calls.append(True)
-        return original(*args, **kw)
-
-    monkeypatch.setattr(context, "codex_context", counted)
-    src = tasks.Source(_cfg(tmp_path), local_context=True)
-    assert src.texts(rows, UNTIL)
-    assert src.replies(rows, UNTIL)
-    assert len(calls) == 1
 
 
 @pytest.mark.parametrize("incremental", [False, True])

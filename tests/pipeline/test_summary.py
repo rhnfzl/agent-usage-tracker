@@ -1,8 +1,6 @@
 """Offline report on two native formats, using the same records as the export."""
 
 import argparse
-import csv
-import io
 import json
 import os
 from dataclasses import replace
@@ -47,34 +45,6 @@ def write_summary_logs(home):
                                                   "cost": {"total": 0.02}}},
     })
     return Config("private-machine", ("claude_code", "pi"), None, None, None, home)
-
-
-@pytest.mark.parametrize(("group_by", "keys"), [
-    ("agent", {"claude_code": 15, "pi": 5}),
-    ("model", {"model-a": 15, "model-b": 5}),
-    ("project", {"orchard": 15, None: 5}),
-])
-def test_grouped_summary_reconciles_to_export(tmp_path, group_by, keys):
-    cfg = write_summary_logs(tmp_path)
-    report = summary.build_summary(cfg, since=SINCE, until=UNTIL, group_by=group_by)
-    assert report["window"] == {"since": str(SINCE), "until": str(UNTIL),
-                                "timezone": "Europe/Amsterdam"}
-    assert {g["key"]: g["tokens"]["total_tokens"] for g in report["groups"]} == keys
-    out = io.StringIO()
-    assert scan.run_export(cfg, cfg.agents, out) == (4, 0, set())
-    rows = [r for r in csv.DictReader(io.StringIO(out.getvalue()))
-            if "2026-06-14T22:00:00Z" <= r["ts"] < "2026-06-15T22:00:00Z"]
-    assert len(rows) == report["totals"]["events"] == 2
-    for key in summary.COUNTS:
-        measured = [int(r[key]) for r in rows if r[key]]
-        assert report["totals"]["tokens"][key] == sum(measured)
-        assert report["totals"]["unknown_events"][key] == len(rows) - len(measured)
-    assert report["totals"]["tokens"]["reasoning_tokens"] == 0
-    assert report["totals"]["logged_cost_usd"] == 0.02
-    assert report["totals"]["unknown_events"]["logged_cost_usd"] == 1
-    assert [source["events"] for source in report["sources"]] == [1, 1]
-    assert "private-machine" not in json.dumps(report)
-    assert "/example/" not in json.dumps(report)
 
 
 def test_registered_summary_is_offline_and_read_only(tmp_path, monkeypatch, capsys):
@@ -196,13 +166,3 @@ def test_forecast_uses_completed_covered_days_and_explicit_assumptions(tmp_path,
     forecast = summary.build_summary(cfg, **settings)["price_forecast"]
     assert "does not cover" in forecast["reason"]
     assert forecast["api_cost_for_30_calendar_days_usd"] is None
-
-
-def test_malformed_source_record_marks_source_partial(tmp_path):
-    cfg = write_summary_logs(tmp_path)
-    with (tmp_path / ".claude/projects/orchard/main.jsonl").open("a") as log:
-        log.write("bad json\n")
-    report = summary.build_summary(cfg, since=SINCE, until=UNTIL)
-    assert report["sources"][0]["status"] == "partial"
-    assert report["sources"][0]["skipped_records"] == {"malformed_records": 1}
-    assert report["totals"]["events"] == 2

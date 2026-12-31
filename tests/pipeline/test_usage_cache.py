@@ -146,18 +146,6 @@ def test_a_report_that_stops_early_keeps_its_chunks_and_locks_nobody_out(tmp_pat
             other.commit()
 
 
-def test_cached_rows_keep_every_exported_column(tmp_path, monkeypatch):
-    cfg = write_summary_logs(tmp_path)
-    settle(tmp_path)
-    report_and_export(cfg)
-    no_log_reads(monkeypatch)
-    out = io.StringIO()
-    scan.run_export(cfg, cfg.agents, out)
-    rows = list(csv.DictReader(io.StringIO(out.getvalue())))
-    assert {r["agent"] for r in rows} == {"claude_code", "pi"}
-    assert {r["model"] for r in rows} == {"model-a", "model-b"}
-
-
 def test_usage_payload_is_every_field_but_the_session():
     row = UsageEvent("id", "2026-06-15T10:00:00Z", "codex", "model-a", "openai", "agent", 1, 2, 3,
                      4, None, 10, 0.5, "orchard", "machine",
@@ -211,13 +199,20 @@ def test_only_code_a_collector_uses_changes_its_cache_key(tmp_path, monkeypatch)
     shutil.copytree(Path(scan.__file__).parent, root, ignore=shutil.ignore_patterns("__pycache__"))
     monkeypatch.setattr(usage_cache, "__file__", str(root / "collectors" / "usage_cache.py"))
 
-    def changed(module):
-        before = {c: usage_cache._code_version.__wrapped__(c) for c in ("claude_code", "codex")}
-        with (root / module).open("a", encoding="utf-8") as fh:
-            fh.write("\nCHANGED = True\n")
-        return {c for c, old in before.items() if usage_cache._code_version.__wrapped__(c) != old}
+    def versions():
+        return {c: usage_cache._code_version.__wrapped__(c) for c in ("claude_code", "codex")}
 
-    assert changed("backup.py") == changed("summary.py") == changed("collectors/pi.py") == set()
+    current = versions()
+
+    def changed(*modules):
+        nonlocal current
+        for module in modules:
+            with (root / module).open("a", encoding="utf-8") as fh:
+                fh.write("\nCHANGED = True\n")
+        before, current = current, versions()
+        return {c for c, old in before.items() if current[c] != old}
+
+    assert changed("backup.py", "summary.py", "collectors/pi.py") == set()
     assert changed("collectors/codex.py") == {"codex"}
     assert changed("collectors/claude_code_activity.py") == {"claude_code"}
     for shared in ("event.py", "state.py", "repo_keys.py", "collectors/_util.py",

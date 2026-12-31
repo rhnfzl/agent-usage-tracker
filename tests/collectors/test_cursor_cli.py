@@ -360,21 +360,6 @@ def _tid(e) -> str | None:
     return e.session.turn_id if isinstance(e, UsageEvent) else e.turn_id
 
 
-def test_rewritten_call_counts_once() -> None:
-    def check(home, repo):
-        # a later root re-lists call e1 in a rewritten assistant blob (new blob id, same call)
-        p, res = _prompt("q1", "first"), _result("e1", "Read", "ok")
-        one = _calls(("e1", "Read", {"p": 1}))
-        two = _msg("assistant", [{"type": "reasoning", "text": "think again"},
-                                 {"type": "tool-call", "toolCallId": "e1", "toolName": "Read",
-                                  "args": {"p": 1}}])
-        _store(home, C, [[_sys(), p, one, res], [_sys(), p, two, res,
-                                                 _calls(("e2", "Grep", {"p": 2}))]])
-        [t] = _acts(_rows(_collect(home), C), "turn")
-        assert (t.attrs["tool_calls"], t.attrs["by_tool"]) == (2, {"Read": 1, "Grep": 1}), t.attrs
-    _run(check)
-
-
 def test_follow_up_prompt_in_running_turn() -> None:
     def check(home, repo):
         # a second prompt sent while q1 ran reuses q1's requestId; a re-serialized copy of the

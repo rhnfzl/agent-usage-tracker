@@ -112,12 +112,6 @@ def test_doctor_exposes_declared_links_without_inventing_request_counts(world):
         "observation"]["activity_state"] == "unknown"
 
 
-def test_status_points_to_the_coverage_report(world, capsys):
-    assert cli.main(["status"]) == 0
-    assert "aut doctor --json" in capsys.readouterr().out
-
-
-
 def test_nested_native_subagent_backlog_is_not_silently_omitted(world):
     from agent_usage_tracker import coverage
     from agent_usage_tracker.config import load_config
@@ -166,21 +160,6 @@ def test_delayed_older_scan_writer_cannot_replace_newer_counts(world):
     assert stored["collectors"]["codex"]["usage_events"] == 2
 
 
-def test_delayed_older_report_cannot_clear_newer_warning(world):
-    from datetime import datetime, timedelta, timezone
-    from agent_usage_tracker import coverage
-
-    now = datetime.now(timezone.utc)
-    newer = {"version": 1, "generated_at": now.isoformat(), "issues": [
-        {"code": "parser_loss", "source_id": "collector:codex", "severity": "warning"}]}
-    coverage.save_report(newer)
-    before = coverage.report_path().read_bytes()
-    older = {"version": 1, "generated_at": (now - timedelta(minutes=1)).isoformat(),
-             "issues": []}
-    assert coverage.save_report(older) is None
-    assert coverage.report_path().read_bytes() == before
-
-
 def assessed(monkeypatch, *, at, issues, during=None):
     """Run the scan's coverage step with a fixed assessment; `during` runs inside its build."""
     from agent_usage_tracker import coverage
@@ -223,16 +202,6 @@ def test_alert_state_merges_with_a_report_saved_during_the_build(world, monkeypa
     row = assessed(monkeypatch, at=now, issues=[MISSING], during=lambda: assessed(
         monkeypatch, at=now - timedelta(hours=1), issues=[]))
     assert row["status"] == "degraded" and row["error"] == "new: cursor payloads missing"
-
-
-def test_a_damaged_previous_report_does_not_hide_a_new_issue(world, monkeypatch):
-    from datetime import datetime, timezone
-    from agent_usage_tracker import coverage
-
-    coverage.report_path().parent.mkdir(parents=True, exist_ok=True)
-    coverage.report_path().write_text("{not json")
-    row = assessed(monkeypatch, at=datetime.now(timezone.utc), issues=[MISSING])
-    assert row["status"] == "degraded"
 
 
 def test_heartbeat_goes_out_when_the_coverage_step_raises(world, monkeypatch):

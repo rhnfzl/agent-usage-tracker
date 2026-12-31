@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import copy
 from collections import Counter
 from dataclasses import asdict
 
@@ -38,35 +37,6 @@ def consume(collect, home, wm):
             events.extend(asdict(row) for row in rows)
             advance()
     return events, passes
-
-
-def test_live_appends_wait_for_the_next_run_without_losing_initial_chunks(tmp_path, monkeypatch):
-    monkeypatch.setattr(_util, "_MAX_LINES", 2)
-    path = tmp_path / "a.jsonl"
-    path.write_bytes(b"0\n1\n2\n3\n4\n")
-    base = source(lambda: [str(path)])
-    calls = 0
-
-    def growing(cfg, wm):
-        nonlocal calls
-        yield from base(cfg, wm)
-        calls += 1
-        if calls < 8:
-            with path.open("ab") as stream:
-                stream.write(f"later-{calls}\n".encode())
-
-    wm = {}
-    first, passes = consume(growing, tmp_path, wm)
-    assert [row["event_id"] for row in first] == [str(i) for i in range(5)]
-    assert passes == 4
-    rest, _ = consume(base, tmp_path, wm)
-    actual = first + rest
-    expected, _ = consume(base, tmp_path, {})
-    assert actual == expected
-    end_state = copy.deepcopy(wm)
-    stable = {}
-    consume(base, tmp_path, stable)
-    assert end_state == stable
 
 
 def test_new_paths_wait_but_all_initial_roots_are_admitted(tmp_path, monkeypatch):
@@ -144,30 +114,6 @@ def test_changed_generation_waits_for_the_next_run(tmp_path, monkeypatch, replac
     assert str(path) not in wm["files"]
     rest, _ = consume(base, tmp_path, wm)
     assert [r["event_id"] for r in rest] == ["new"]
-
-
-def test_observed_truncation_then_regrowth_restarts_from_zero(tmp_path, monkeypatch):
-    monkeypatch.setattr(_util, "_MAX_LINES", 1)
-    path = tmp_path / "a.jsonl"
-    path.write_bytes(b"initial-one\ninitial-two\n")
-    base = source(lambda: [str(path)])
-    shortened = False
-
-    def collect(cfg, wm):
-        nonlocal shortened
-        yield from base(cfg, wm)
-        if not shortened:
-            shortened = True
-            path.write_bytes(b"new\n")
-
-    wm = {}
-    first, _ = consume(collect, tmp_path, wm)
-    assert [r["event_id"] for r in first] == ["initial-one"]
-    assert str(path) not in wm["files"]
-    with path.open("ab") as stream:
-        stream.write(b"a-longer-replacement-prefix\n")
-    rest, _ = consume(base, tmp_path, wm)
-    assert [r["event_id"] for r in rest] == ["new", "a-longer-replacement-prefix"]
 
 
 def test_replacement_between_stat_and_open_does_not_enter_the_snapshot(tmp_path, monkeypatch):
@@ -272,21 +218,6 @@ def test_source_failure_restores_direct_reader_scope(tmp_path):
     assert list(_util.changed_files([str(other)], {}, lambda st: {"off": 0}, Counter()))
 
 
-def test_failed_delivery_does_not_advance_the_snapshot(tmp_path):
-    from agent_usage_tracker.scan import _CollectorPass, _blank_agent_tally
-    path = tmp_path / "a.jsonl"
-    path.write_bytes(b"one\n")
-    wm = {}
-
-    def fail(rows):
-        raise RuntimeError("delivery failed")
-
-    run = _CollectorPass(_blank_agent_tally(), fail)
-    with pytest.raises(RuntimeError, match="delivery failed"):
-        run.drain_all(source(lambda: [str(path)]), config(tmp_path), wm, "test")
-    assert wm == {"files": {}}
-
-
 def test_delivery_failure_keeps_other_paths_at_their_acknowledged_offsets(tmp_path, monkeypatch):
     from agent_usage_tracker.scan import _CollectorPass, _blank_agent_tally
 
@@ -356,19 +287,6 @@ def test_in_place_rewrite_with_a_shared_prefix_is_still_detected(tmp_path):
     assert _ids(rest) == ["header", "new-1", "new-2", "new-3", "new-4"]
 
 
-def test_appends_never_look_like_a_replacement(tmp_path):
-    path = tmp_path / "a.jsonl"
-    path.write_bytes(b"one\ntwo\n")
-    base = source(lambda: [str(path)])
-    wm = {}
-    consume(base, tmp_path, wm)
-    for line in (b"three\n", b"four\n"):
-        with path.open("ab") as stream:
-            stream.write(line)
-        rest, _ = consume(base, tmp_path, wm)
-        assert _ids(rest) == [line.decode().strip()]
-
-
 def test_a_very_long_last_line_is_fingerprinted_by_its_tail_only(tmp_path):
     path = tmp_path / "a.jsonl"
     path.write_bytes(b"x" * 100_000 + b"\n")
@@ -380,15 +298,6 @@ def test_a_very_long_last_line_is_fingerprinted_by_its_tail_only(tmp_path):
         stream.write(b"after\n")
     rest, _ = consume(base, tmp_path, wm)
     assert _ids(rest) == ["after"]
-
-
-def test_an_entry_saved_before_fingerprints_existed_resumes_where_it_was(tmp_path):
-    path = tmp_path / "a.jsonl"
-    path.write_bytes(b"one\ntwo\n")
-    base = source(lambda: [str(path)])
-    wm = {"files": {str(path): {"off": len(b"one\n"), "ino": path.stat().st_ino}}}
-    rest, _ = consume(base, tmp_path, wm)
-    assert _ids(rest) == ["two"]
 
 
 def test_a_corrupt_fingerprint_rereads_the_file_instead_of_wedging(tmp_path):

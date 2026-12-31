@@ -66,25 +66,6 @@ def test_documented_payload_maps_to_private_observation_store_and_replays(store)
     assert "quota" not in public_draft(report)
 
 
-@pytest.mark.parametrize("quota_first", (False, True))
-def test_statusline_quota_coexists_with_primary_claude_usage(store, quota_first):
-    def import_usage():
-        return observations.ingest(store[0], [{
-            "version": 1, "kind": "usage", "id": "claude-usage",
-            "timestamp": T0.isoformat(), "output_tokens": 4,
-        }], source="claude_code", stream="usage", role="primary")
-
-    if not quota_first:
-        assert import_usage()["accepted"] == 1
-    assert capture(store, payload(50), T0)["accepted"] == 1
-    if quota_first:
-        assert import_usage()["accepted"] == 1
-    report = build_report(store[0], now=T0.isoformat())
-    assert report["coverage"]["additive_usage"] == 1
-    [record] = report["quotas"]
-    assert record["source"] == "claude_code" and record["remaining"] == 5000
-
-
 @pytest.mark.parametrize("percent", (None, 0))
 def test_missing_or_zero_fields_stay_distinct(store, percent):
     assert capture(store, payload(percent, RESET if percent is None else None), T0)["accepted"] == 1

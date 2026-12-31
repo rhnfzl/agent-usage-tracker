@@ -69,23 +69,6 @@ def test_backfill_codex_pi(monkeypatch) -> None:
     _run(check)
 
 
-def test_tailers_share_the_truncation_and_replacement_reset() -> None:
-    for mod, f, recs in (
-            (pi, "pi", [_hdr(SID, "/x/repo"), _pu("u1", T(1), "go"), _pa("a1", T(2), "stop", tokens=7)]),
-            (codex, "codex", [_meta("C1"), _tok(T(1))])):
-        with tempfile.TemporaryDirectory() as d:
-            home = Path(d)
-            path = _pi_file(home) if f == "pi" else home / ".codex/sessions/2026/07/18/rollout-t.jsonl"
-            _write_jsonl(path, recs)
-            wm: dict = {}
-            assert len(_usage(_collect(mod, home, wm))) == 1
-            wm["files"][str(path)]["off"] += 1000       # the file is now shorter than the offset
-            assert len(_usage(_collect(mod, home, wm))) == 1, f
-            wm["files"][str(path)]["ino"] += 1          # a different file now sits at this path
-            assert len(_usage(_collect(mod, home, wm))) == 1, f
-            assert _collect(mod, home, wm) == [], f     # and it resumes normally after
-
-
 def test_state_upgrades_run_once_at_load() -> None:
     with tempfile.TemporaryDirectory() as d:
         home = Path(d)

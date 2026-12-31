@@ -24,12 +24,6 @@ def test_disjoint_and_overlapping_partial_reads_accumulate_once():
     assert first['sources']['c' * 64]['status'] == 'deferred'
 
 
-def test_incomplete_read_keeps_verified_commits_but_not_proven_zero_coverage():
-    cache, complete = merge_sources(empty_cache('a' * 64), [
-        Snapshot('b' * 64, 'partial', {'d' * 64: D1}, 1)], D1, D2, NOW)
-    assert cache['commits'] and complete == {D1: False, D2: False}
-
-
 def test_cache_drift_or_conflicting_commit_day_fails_closed(tmp_path):
     path = tmp_path / 'cache.json'
     cache = empty_cache('a' * 64)

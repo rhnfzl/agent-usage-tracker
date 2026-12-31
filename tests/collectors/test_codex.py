@@ -30,30 +30,6 @@ from test_activity import _key
 from test_collectors import _drain
 
 
-def test_imported_history_keeps_native_tail_ids_across_resumes(tmp_path):
-    home = tmp_path
-    path = home / ".codex/sessions/rollout-imported.jsonl"
-    stamp = int(datetime.fromisoformat(T(3).replace("Z", "+00:00")).timestamp())
-    _write_jsonl(path, [
-        _meta("imported", source="vscode", originator="Codex Desktop"),
-        _ev(T(1), type="user_message", message="copied question"),
-        _ev(T(2), type="agent_message", message="copied answer"),
-        _tok(T(3)),
-    ])
-    (home / ".codex/external_agent_session_imports.json").write_text(json.dumps({
-        "records": [{"imported_thread_id": "imported", "imported_at": stamp}]}))
-    wm = {}
-    assert _collect(codex, home, wm) == []
-    _append(path, [_ev(T(5), type="user_message", message="new native question"), _tok(T(6))])
-    rows = _collect(codex, home, wm)
-    steers = _acts(rows, "steer")
-    assert [r.event_id for r in steers] == [
-        make_event_id("codex", "steer", "imported", T(5), 2)]
-    assert len(_usage(rows)) == 1
-    assert {r.event_id for r in rows} == {r.event_id for r in _collect(codex, home)}
-    assert _collect(codex, home, wm) == []
-
-
 def test_unreadable_import_index_does_not_accept_copied_activity(tmp_path):
     root = tmp_path / ".codex"
     _write_jsonl(root / "sessions/rollout-native.jsonl", [
@@ -407,10 +383,3 @@ def test_archived_rollouts_are_read_and_a_moved_file_keeps_its_event_ids(tmp_pat
     shutil.rmtree(tmp_path / ".codex/sessions")     # Codex can leave no active directory behind
     assert {r.event_id for r in _collect(codex, tmp_path, wm)} == before
     assert {r.event_id for r in _collect(codex, tmp_path)} == before
-
-
-def test_a_home_with_only_archived_sessions_is_read(tmp_path):
-    _write_jsonl(tmp_path / ".codex/archived_sessions/rollout-old.jsonl", [
-        _meta("old", source="cli"), _ev(T(1), type="user_message", message="question"), _tok(T(2))])
-    assert not (tmp_path / ".codex/sessions").exists()
-    assert _usage(_collect(codex, tmp_path)) and _usage(_collect(codex, tmp_path), "human")

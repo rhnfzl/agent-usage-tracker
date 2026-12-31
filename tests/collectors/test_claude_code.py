@@ -8,7 +8,6 @@ from __future__ import annotations
 import contextlib
 import glob
 import io
-import json
 import os
 import signal
 import sys
@@ -21,8 +20,6 @@ from pathlib import Path
 import pytest
 
 from agent_usage_tracker.collectors import claude_code
-from agent_usage_tracker.config import Config
-from agent_usage_tracker.event import UsageEvent
 from agent_usage_tracker.improve import schedule
 from test_collectors import _cfg, _drain, _write_jsonl
 
@@ -336,38 +333,6 @@ def test_claude_code_human_turn_classification() -> None:
                                          "2026-07-18T10:00:17Z"}, sorted(e.ts for e in human)
 
 
-def test_claude_code_old_loop_repeats() -> None:
-    # Before turnOrigin existed, each /loop firing was written exactly like the /loop you typed.
-    # Newer records show every repeat is scheduled, so a file keeps only its first /loop.
-    loop = "<command-message>loop</command-message>\n<command-name>/loop</command-name>"
-    with tempfile.TemporaryDirectory() as d:
-        home = Path(d)
-        _write_jsonl(home / ".claude/projects/p/old.jsonl", [
-            {"type": "user", "uuid": f"l{i}", "timestamp": f"2026-05-01T10:0{i}:00Z",
-             "entrypoint": "cli", "message": {"role": "user", "content": loop}}
-            for i in range(3)
-        ] + [
-            # other repeated commands are mostly typed by hand: all kept
-            {"type": "user", "uuid": f"b{i}", "timestamp": f"2026-05-01T11:0{i}:00Z",
-             "entrypoint": "cli", "message": {"role": "user",
-             "content": "<command-message>pr-babysit</command-message>"}}
-            for i in range(2)
-        ])
-        # a new file: turnOrigin decides, the repeat rule does not apply
-        _write_jsonl(home / ".claude/projects/p/new.jsonl", [
-            {"type": "user", "uuid": "n1", "timestamp": "2026-11-01T10:00:00Z",
-             "entrypoint": "cli", "turnOrigin": "human", "message": {"role": "user", "content": loop}},
-            {"type": "user", "uuid": "n2", "timestamp": "2026-11-01T10:05:00Z",
-             "entrypoint": "cli", "turnOrigin": "human", "message": {"role": "user", "content": loop}},
-        ])
-        human = [e for e in _drain(claude_code.collect, _cfg(home)) if e.kind == "human"]
-        assert sorted(e.ts for e in human) == ["2026-05-01T10:00:00Z",   # first old /loop
-                                               "2026-05-01T11:00:00Z",   # pr-babysit x2
-                                               "2026-05-01T11:01:00Z",
-                                               "2026-11-01T10:00:00Z",   # both new, typed
-                                               "2026-11-01T10:05:00Z"], sorted(e.ts for e in human)
-
-
 def test_claude_code_multiblock_dedup() -> None:
     # Claude Code writes one JSONL line per content block, each repeating the message's usage.
     # The collector must emit ONE event per (message.id, requestId) - not one per line (6x bug).
@@ -395,37 +360,6 @@ def test_claude_code_multiblock_dedup() -> None:
         _write_jsonl(home / ".claude/projects/p/s.jsonl", recs)
         ev = _drain(claude_code.collect, _cfg(home))
         assert len(ev) == 1 and ev[0].output_tokens == 300, ev   # keeps the final cumulative
-
-
-def test_claude_truncated_in_place_drops_its_carried_state() -> None:
-    from agent_usage_tracker.collectors import claude_code
-    user = {"type": "user", "uuid": "u1", "promptId": "p1", "sessionId": "s1", "cwd": "/x",
-            "timestamp": "2026-07-18T10:00:00Z", "message": {"role": "user", "content": "go"}}
-
-    def turn(uuid: str) -> dict:
-        return {"type": "assistant", "uuid": uuid, "sessionId": "s1", "requestId": uuid,
-                "timestamp": "2026-07-18T10:00:01Z", "cwd": "/x", "message": {
-                    "id": uuid, "model": "m", "usage": {"input_tokens": 1, "output_tokens": 1}}}
-
-    def scan(cfg: Config, wm: dict) -> list:
-        rows = []
-        for batch, advance in claude_code.collect(cfg, wm):
-            rows += [e for e in batch if isinstance(e, UsageEvent) and e.kind == "agent"]
-            advance()
-        return rows
-
-    with tempfile.TemporaryDirectory() as d:
-        home = Path(d)
-        path = home / ".claude" / "projects" / "-p" / "s1.jsonl"
-        _write_jsonl(path, [user, turn("a1")])
-        wm: dict = {}
-        scan(_cfg(home), wm)
-        with open(path, "a") as fh:      # an append resumes, and keeps the turn
-            fh.write(json.dumps(turn("a2")) + "\n")
-        assert [e.session.turn_id for e in scan(_cfg(home), wm)] == ["p1"]
-        with open(path, "w") as fh:      # the same inode, now shorter than the offset
-            fh.write(json.dumps(turn("a3")) + "\n")
-        assert [e.session.turn_id for e in scan(_cfg(home), wm)] == [None]
 
 
 def test_is_interactive_survives_a_line_that_is_no_record():

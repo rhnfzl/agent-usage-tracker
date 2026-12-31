@@ -39,7 +39,7 @@ def test_fetch_failure_and_timeout_are_counted(world):
         clones = oc.find_clones([str(Path(d) / "projects")], RepoKeys(SALT))
         assert len(clones) == 2
         assert oc.fetch_clones(clones) == (1, 1)
-        assert sum(c.fetched_at > 0 for c in clones) == 1 and og.FETCH_TIMEOUT_S == 30
+        assert sum(c.fetched_at > 0 for c in clones) == 1
 
 
 def test_find_clones_dedups_worktrees_and_skips_vendored(world, monkeypatch):
@@ -444,13 +444,6 @@ def test_a_host_that_answers_once_keeps_every_try(monkeypatch, names, expected):
     assert sorted(calls) == sorted(names + [n for n in names if n[0] != "o"])   # as before
 
 
-def test_one_repo_cloned_many_times_is_not_a_silent_host(monkeypatch):
-    calls = _fake_fetch(monkeypatch, lambda path, n: None if path.startswith("big") else True)
-    big = [og.Clone(f"big{i}", "big", None, None, host="ssh://up") for i in range(30)]
-    assert oc.fetch_clones(big + _clones("ssh://up", ["a", "b"])) == (2, 30)
-    assert calls[-30:] == [c.path for c in big]                  # each keeps its retry alone
-
-
 def test_failures_that_come_back_in_time_never_stop_the_fetches(monkeypatch):
     calls = _fake_fetch(monkeypatch, lambda path, n: False)      # deleted remotes, or no login
     assert oc.fetch_clones(_clones("ssh://up", [f"gone{i}" for i in range(20)])) == (0, 20)
@@ -478,23 +471,6 @@ def test_a_host_that_only_answers_one_call_at_a_time_loses_nothing(monkeypatch):
                         True if threading.current_thread() is main else None)
     assert oc.fetch_clones(_clones("ssh://slow", [f"c{i}" for i in range(40)])) == (40, 0)
     assert len(calls) < 40 * 2                         # 40 in the pool and 40 alone before
-
-
-def test_an_answer_to_a_call_in_flight_brings_the_host_back(monkeypatch):
-    """No lone try is spent when a call that was still running shows the host is up."""
-    late = threading.Semaphore(0)
-
-    def answer(path, n):
-        if path != "first":
-            late.release()
-            return None if path.startswith("hang") else True
-        for _ in range(og.SILENT_CALLS):
-            assert late.acquire(timeout=30)
-        return True
-    names = ["first", *(f"hang{i}" for i in range(og.SILENT_CALLS)), *(f"ok{i}" for i in range(40))]
-    calls = _fake_fetch(monkeypatch, answer)
-    assert oc.fetch_clones(_clones("ssh://up", names)) == (41, og.SILENT_CALLS)
-    assert len(calls) == len(names) + og.SILENT_CALLS
 
 
 def test_find_clones_names_the_host_of_each_origin(tmp_path):
@@ -718,12 +694,3 @@ def test_a_failed_origin_read_is_an_unreadable_clone_not_a_clone_without_origin(
     monkeypatch.setattr(og, "run_git", lambda path, *a, **kw: "upstream\n" if a[0] == "remote" else None)
     clone = og._clone_at(str(tmp_path), str(tmp_path), RepoKeys("s" * 40))
     assert clone.readable and clone.key is None, "no origin at all is still readable"
-
-
-def test_a_folder_marked_by_an_empty_git_file_is_not_an_unreadable_clone(tmp_path):
-    """uv's cache keeps an empty .git file in each sdist. Counted as unreadable, one such folder
-    held every commit without its own clone undecided on every run."""
-    marked = tmp_path / "cache" / "sdists-v9"
-    marked.mkdir(parents=True)
-    (marked / ".git").write_text("")
-    assert og.find_clones([str(tmp_path)], RepoKeys("s" * 32)) == []

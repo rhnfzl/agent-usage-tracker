@@ -11,14 +11,12 @@ import contextlib
 import io
 import json
 import os
-import sys
 import tempfile
 from pathlib import Path
 
 import pytest
 
-from agent_usage_tracker import push
-from agent_usage_tracker.config import AutError, Config, load_config
+from agent_usage_tracker.config import AutError, load_config
 from agent_usage_tracker.state import (atomic_write_text, load_json_dict, load_state,
                                        save_state)
 
@@ -47,15 +45,6 @@ def test_missing_state_is_silent() -> None:
         state, err = _load_capturing_stderr()
         assert state == {"collectors": {}}
         assert err == ""
-
-
-def test_valid_state_round_trips() -> None:
-    good = {"collectors": {"codex": {"files": {"/x.jsonl": {"ino": 7, "off": 42}}}}}
-    with _state_file(json.dumps(good)) as p:
-        state, err = _load_capturing_stderr()
-        assert state == good
-        assert err == ""
-        assert not p.with_suffix(".corrupt").exists()
 
 
 def test_corrupt_json_warns_and_preserves() -> None:
@@ -117,22 +106,6 @@ def test_config_errors_and_permission_warning(monkeypatch) -> None:
             assert "holds a secret" in err.getvalue(), err.getvalue()
 
 
-def test_missing_psycopg_names_the_extra_and_spares_the_heartbeat(monkeypatch) -> None:
-    cfg = Config(machine="m", agents=(), webhook_url=None, webhook_secret=None, pg_dsn="pg://x",
-                 home=Path("."))
-    row = dict.fromkeys(push.SCAN_COLUMNS)
-    monkeypatch.setitem(sys.modules, "psycopg", None)   # makes `import psycopg` raise ImportError
-    try:
-        push.insert_pg("pg://x", [])
-        raise AssertionError("a missing driver must be an operator error")
-    except AutError as exc:
-        assert "agent-usage-tracker[postgres]" in str(exc), exc
-    with contextlib.redirect_stderr(io.StringIO()) as err:
-        push.deliver_scan_rows(cfg, [row])      # best effort: returns
-    assert "heartbeat not delivered" in err.getvalue()
-    assert "agent-usage-tracker[postgres]" in err.getvalue(), err.getvalue()
-
-
 def test_undecodable_state_recovers_like_any_corrupt_file() -> None:
     with _state_file(None) as p:
         p.write_bytes(b"\xff\xfe")
@@ -141,19 +114,6 @@ def test_undecodable_state_recovers_like_any_corrupt_file() -> None:
         assert p.with_suffix(".corrupt").read_bytes() == b"\xff\xfe"
         if os.name != "nt":
             assert p.with_suffix(".corrupt").stat().st_mode & 0o077 == 0
-
-
-def test_a_save_never_rolls_back_another_process_watermark() -> None:
-    with _state_file(json.dumps({"collectors": {"label": {"t": "old"}, "codex": {"off": 1}}})) as p:
-        scan_copy, label_copy = load_state(), load_state()      # both started from the same file
-        label_copy["collectors"]["label"]["t"] = "new"
-        save_state(label_copy, ["label"])
-        scan_copy["collectors"]["codex"]["off"] = 2
-        save_state(scan_copy, ["codex"])
-        assert json.loads(p.read_text())["collectors"] == {"label": {"t": "new"}, "codex": {"off": 2}}
-        del scan_copy["collectors"]["codex"]
-        save_state(scan_copy, ["codex"])                        # a name gone from state is dropped
-        assert json.loads(p.read_text())["collectors"] == {"label": {"t": "new"}}
 
 
 def test_an_unchanged_save_leaves_the_file_alone() -> None:

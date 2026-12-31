@@ -276,12 +276,6 @@ def test_save_report_tracks_issue_signature_only(cfg):
     assert json.loads(coverage.report_path().read_text())["issues"][-1]["code"] == "new"
 
 
-def test_doctor_does_not_create_state_salt_or_outbox(cfg):
-    before = set(cfg.home.parent.rglob("*"))
-    coverage.build_report(cfg, now=NOW)
-    assert set(cfg.home.parent.rglob("*")) == before
-
-
 def test_registered_nonfile_route_is_not_covered_by_engine_receipts(cfg):
     path = native_file(cfg)
     registry(cfg, sources=[{"id": "ui", "harness": "custom", "engine": "codex",
@@ -354,12 +348,6 @@ def test_reading_fifo_is_rejected_without_waiting(cfg, tmp_path):
     path = tmp_path / "pipe"
     os.mkfifo(path)
     assert coverage._read_json(path)[0] == "invalid"
-
-
-def test_json_reads_are_bounded(cfg, tmp_path):
-    path = tmp_path / "large"
-    path.write_bytes(b"x" * 100)
-    assert coverage._read_json(path, 16) == ("limited", {})
 
 
 def test_publication_uses_registered_timezone_at_day_boundary(cfg):

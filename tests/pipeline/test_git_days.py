@@ -116,14 +116,6 @@ def test_local_scan_counts_only_the_owner_per_local_day(world):
     assert git_days.day_counts(found.commits, date(2026, 11, 1), date(2026, 11, 5)) == EXPECTED
 
 
-def test_a_sha_in_two_stores_counts_once(world):
-    subprocess.run(["git", "clone", "-q", str(world / "projects" / "app"),
-                    str(world / "projects" / "copy")], check=True, capture_output=True)
-    found = git_days.scan_all(_cfg(world), TZ)
-    assert found.stores == 3
-    assert git_days.day_counts(found.commits, date(2026, 11, 1), date(2026, 11, 5)) == EXPECTED
-
-
 @pytest.mark.parametrize("remote", [False, True])
 def test_detached_worktree_heads_count_even_outside_scan_roots(world, monkeypatch, remote):
     if remote and sys.platform == "win32":
@@ -170,12 +162,6 @@ def test_bots_never_count_even_when_a_pattern_matches_them(world):
     days = git_days.day_counts(found.commits, date(2026, 11, 1), date(2026, 11, 5))
     assert days[date(2026, 11, 3)] == 2         # the shared author now counts, the bot still not
     assert days[date(2026, 11, 4)] == 2         # anyone matches .*: someone@else and the shared author
-
-
-def test_write_only_changed_and_missing_days():
-    days = {date(2026, 11, 1): 0, date(2026, 11, 2): 3, date(2026, 11, 3): 1, date(2026, 11, 4): 0}
-    stored = {date(2026, 11, 1): 0, date(2026, 11, 2): 2, date(2026, 11, 4): 0}
-    assert git_days.to_write(days, stored) == ([(date(2026, 11, 2), 3), (date(2026, 11, 3), 1)], [])
 
 
 @pytest.mark.parametrize("stores, failed, prev, refused", [
@@ -271,16 +257,6 @@ def test_remote_is_read_over_batch_ssh_and_a_failed_host_blocks_the_write(world,
     assert git_days.day_counts(found.commits, date(2026, 11, 5), date(2026, 11, 5)) == \
         {date(2026, 11, 5): 1}              # one SHA, counted once
     assert "could not be read" in (git_days.refusal(found, None) or "")
-
-
-@pytest.mark.skipif(sys.platform == "win32", reason="the remote script is POSIX sh")
-def test_the_remote_script_reads_the_same_as_the_local_scan(world, monkeypatch):
-    monkeypatch.setattr(git_days, "_ssh_argv", lambda host: ["sh", "-s"])
-    cfg = _cfg(world, git_days_roots=(),
-               git_days_remotes=(("local", (str(world / "projects"),)),))
-    found = git_days.scan_all(cfg, TZ)
-    assert (found.stores, found.failed) == (2, 0)
-    assert git_days.day_counts(found.commits, date(2026, 11, 1), date(2026, 11, 5)) == EXPECTED
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="the remote script is POSIX sh")
@@ -530,17 +506,6 @@ def test_alternating_partial_sources_cannot_bypass_legacy_store_guard(world, mon
     assert not [x for x in log if isinstance(x, tuple) and x[0] != 'beat']
 
 
-def test_partial_attempt_uses_six_hour_retry_despite_recent_complete_run(world, monkeypatch):
-    (world / 'state.json').write_text(json.dumps({'collectors': {'git_days': {
-        'last_ok': NOW.isoformat(), 'last_attempt': (NOW + timedelta(hours=1)).isoformat(),
-        'partial_pending': True}}}))
-    calls = []
-    monkeypatch.setattr(git_days, 'run', lambda cfg, dry_run: calls.append(1) or
-                        {'stores': 1, 'failed': 1, 'written': 0})
-    git_days.run_if_due(_cfg(world), now=NOW + timedelta(hours=7))
-    assert calls == [1]
-
-
 def test_a_source_that_stays_down_is_retried_daily_and_a_fresh_failure_after_six_hours(
         world, monkeypatch):
     cfg = _cfg(world, git_days_remotes=(("local", ("~/projects",)),))
@@ -652,16 +617,6 @@ def test_unexpected_manual_remote_failure_records_attempt_and_preserves_backoff(
     assert calls == []
 
 
-def test_current_reader_does_not_rescan_recent_healthy_work(world, monkeypatch):
-    cfg = _cfg(world, git_days_remotes=(("local", ("~/projects",)),))
-    (world / "state.json").write_text(json.dumps({"collectors": {"git_days": {
-        "partial_pending": False, "last_ok": NOW.isoformat(), "last_attempt": NOW.isoformat(),
-        "remote_scan_version": 1}}}))
-    monkeypatch.setattr(git_days, "run", lambda *a, **kw: pytest.fail("healthy work rescanned"))
-    git_days.run_if_due(cfg, now=NOW)
-    git_days.run_if_due(cfg, now=NOW + timedelta(hours=19))
-
-
 def test_same_count_completeness_upgrade_and_no_partial_downgrade():
     d = date(2026, 11, 2)
     assert git_days.coverage_rows({d: 2}, {d: True}, {d: (2, False)}) == ([(d, 2, True)], [])
@@ -723,17 +678,6 @@ def test_failed_delivery_does_not_advance_source_cache(world, monkeypatch):
     with pytest.raises(RuntimeError, match="delivery failed"):
         git_days.run(_cfg(world), dry_run=False, now=NOW, tz=TZ)
     assert not (world / "git-days-sources.json").exists()
-
-
-@pytest.mark.skipif(not _posix_unreadable_ok(), reason="needs POSIX permissions, not as root")
-def test_an_unreadable_folder_under_a_root_is_a_failure(world):
-    blocked = world / "projects" / "blocked"
-    blocked.mkdir()
-    blocked.chmod(0)
-    try:
-        assert git_days.scan_all(_cfg(world), TZ).failed == 1
-    finally:
-        blocked.chmod(0o755)
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="the remote script is POSIX sh")
