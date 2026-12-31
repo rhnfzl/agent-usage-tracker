@@ -39,6 +39,15 @@ def test_required_gate_waits_for_every_validation_job():
         assert result and f'test "${result[1]}" = success' in HOSTED_CI, f"the required gate ignores {job}"
 
 
+def test_a_release_waits_for_the_platforms_a_pull_request_does_not():
+    workflows = ROOT / ".github" / "workflows"
+    platforms = (workflows / "platforms.yml").read_text(encoding="utf-8")
+    release = (workflows / "release.yml").read_text(encoding="utf-8")
+    assert "runs-on: macos-latest" in platforms and "\n  workflow_call:\n" in platforms
+    assert "\n  platforms:\n    uses: ./.github/workflows/platforms.yml\n" in release
+    assert "\n  publish:\n    needs: [build, platforms]\n" in release
+
+
 def test_main_push_runs_the_whole_ci_workflow_unless_the_lookup_says_same():
     caller = MAIN_CI.split("\n  ci:\n", 1)[1]
     assert "if: ${{ !cancelled() && needs.tested.outputs.same != 'true' }}\n" in caller

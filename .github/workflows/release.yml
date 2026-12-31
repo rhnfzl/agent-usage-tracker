@@ -40,9 +40,13 @@ jobs:
           name: dist
           path: dist/
 
+  # A pull request can merge before its macOS run ends, so nothing is published until it passes here.
+  platforms:
+    uses: ./.github/workflows/platforms.yml
+
   # Trusted publishing: PyPI trusts this workflow and environment, so no token is stored anywhere.
   publish:
-    needs: build
+    needs: [build, platforms]
     runs-on: ubuntu-latest
     environment: pypi
     permissions:

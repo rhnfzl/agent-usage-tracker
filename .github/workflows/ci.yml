@@ -15,7 +15,7 @@ concurrency:
 
 jobs:
   # The OS matrix is not decoration: the README claims macOS/Linux/Windows and the
-  # collectors resolve agent log paths per-OS, so all three get exercised.
+  # collectors resolve agent log paths per-OS, so all three get exercised (macOS in platforms.yml).
   test:
     name: test (${{ matrix.os }}, py${{ matrix.python-version }})
     runs-on: ${{ matrix.os }}
@@ -50,33 +50,6 @@ jobs:
       - run: pytest -q -n 3 --dist worksteal --max-worker-restart=0 --durations=15
         env:
           TZ: ${{ matrix.tz }}
-
-  # macOS runners queue for a long time, and GitHub cancels a job that gets none in 15 minutes
-  # (rerun-lost-runners.yml starts it again). So one runner tests the oldest and the newest Python.
-  test-macos:
-    name: test (macos-latest, py3.11 and py3.15)
-    runs-on: macos-latest
-    timeout-minutes: 25
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with:
-          enable-cache: false
-      - run: uv pip install --system -e ".[test]"
-      - run: pytest -q -n 3 --dist worksteal --max-worker-restart=0 --durations=15
-      - uses: actions/setup-python@v5
-        if: ${{ !cancelled() }}
-        with:
-          python-version: "3.15"
-      - run: uv pip install --system -e ".[test]"
-        if: ${{ !cancelled() }}
-      - run: pytest -q -n 3 --dist worksteal --max-worker-restart=0 --durations=15
-        if: ${{ !cancelled() }}
 
   # The sink layer's SQL against a real server, on the shipped schema (sink_stack/apply.sh, with
   # psql from the runner image); every other job skips these tests. Same image as compose.yaml.
@@ -151,17 +124,16 @@ jobs:
     name: CI required
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    needs: [test, test-macos, sink-sql, evidence-mcp, lint]
+    needs: [test, sink-sql, evidence-mcp, lint]
     if: ${{ always() }}
     steps:
       # main.yml reads the tested commit from this name.
       - name: Require every validation job to pass on ${{ github.sha }}
         env:
           TEST: ${{ needs.test.result }}
-          TEST_MACOS: ${{ needs.test-macos.result }}
           SINK_SQL: ${{ needs.sink-sql.result }}
           EVIDENCE_MCP: ${{ needs.evidence-mcp.result }}
           LINT: ${{ needs.lint.result }}
         run: |
-          printf 'test=%s\ntest-macos=%s\nsink-sql=%s\nevidence-mcp=%s\nlint=%s\n' "$TEST" "$TEST_MACOS" "$SINK_SQL" "$EVIDENCE_MCP" "$LINT"
-          test "$TEST" = success && test "$TEST_MACOS" = success && test "$SINK_SQL" = success && test "$EVIDENCE_MCP" = success && test "$LINT" = success
+          printf 'test=%s\nsink-sql=%s\nevidence-mcp=%s\nlint=%s\n' "$TEST" "$SINK_SQL" "$EVIDENCE_MCP" "$LINT"
+          test "$TEST" = success && test "$SINK_SQL" = success && test "$EVIDENCE_MCP" = success && test "$LINT" = success

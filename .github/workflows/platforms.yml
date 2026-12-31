@@ -1,0 +1,42 @@
+name: Platforms
+
+# macOS runners queue for minutes, and GitHub cancels a job that gets none in 15 minutes
+# (rerun-lost-runners.yml starts it again). So a pull request shows this result but can merge without
+# it. A release cannot: release.yml runs this workflow on the tag before it publishes.
+on:
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: platforms-${{ github.event_name }}-${{ github.run_attempt == '1' && github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == '1' }}
+
+jobs:
+  # One runner tests the oldest and the newest Python, because each macOS runner is a new wait.
+  test-macos:
+    name: test (macos-latest, py3.11 and py3.15)
+    runs-on: macos-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+      - run: uv pip install --system -e ".[test]"
+      - run: pytest -q -n 3 --dist worksteal --max-worker-restart=0 --durations=15
+      - uses: actions/setup-python@v5
+        if: ${{ !cancelled() }}
+        with:
+          python-version: "3.15"
+      - run: uv pip install --system -e ".[test]"
+        if: ${{ !cancelled() }}
+      - run: pytest -q -n 3 --dist worksteal --max-worker-restart=0 --durations=15
+        if: ${{ !cancelled() }}

@@ -4,7 +4,7 @@ name: Re-run lost runners
 # before any step ran, and the CI run goes red with no test failure. Start only those jobs again.
 on:
   workflow_run:
-    workflows: [CI, CI on main]
+    workflows: [CI, CI on main, Platforms, Release]
     types: [completed]
 
 permissions: {}
