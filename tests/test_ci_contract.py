@@ -48,6 +48,13 @@ def test_a_release_waits_for_the_platforms_a_pull_request_does_not():
     assert "\n  publish:\n    needs: [build, platforms]\n" in release
 
 
+def test_the_windows_parts_cover_every_test_file():
+    parts = re.search(r"^        part: \[([\d, ]+)\]$", HOSTED_CI, re.M)
+    split = re.search(r"\) % (\d+) -eq \$\{\{ matrix\.part \}\} ", HOSTED_CI)
+    assert parts and split and [int(p) for p in parts[1].split(",")] == list(range(int(split[1])))
+    assert "':(glob)tests/**/test_*.py'" in HOSTED_CI
+
+
 def test_main_push_runs_the_whole_ci_workflow_unless_the_lookup_says_same():
     caller = MAIN_CI.split("\n  ci:\n", 1)[1]
     assert "if: ${{ !cancelled() && needs.tested.outputs.same != 'true' }}\n" in caller

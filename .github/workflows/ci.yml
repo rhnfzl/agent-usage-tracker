@@ -16,18 +16,19 @@ concurrency:
 jobs:
   # The OS matrix is not decoration: the README claims macOS/Linux/Windows and the
   # collectors resolve agent log paths per-OS, so all three get exercised (macOS in platforms.yml).
+  # Windows starts processes and writes small files slowly, so three runners share its tests. Every
+  # Python runs here on Linux; Windows has the oldest and the newest, and platforms.yml the others.
   test:
-    name: test (${{ matrix.os }}, py${{ matrix.python-version }})
-    runs-on: ${{ matrix.os }}
+    name: test (ubuntu-latest, py${{ matrix.python-version }})
+    runs-on: ubuntu-latest
     timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
         python-version: ["3.11", "3.12", "3.13", "3.14", "3.15"]
         # One job runs off UTC, so local-time code (`aut time add`, label days) is exercised.
         include:
-          - { os: ubuntu-latest, python-version: "3.13", tz: America/Los_Angeles }
+          - { python-version: "3.13", tz: America/Los_Angeles }
     steps:
       - uses: actions/checkout@v4
         with:
@@ -40,16 +41,41 @@ jobs:
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: false
-      # The tests write thousands of small files and SQLite commits. Windows' default temp folder is
-      # on the slow C: drive; the runner's own temp folder is on the work drive, outside the checkout.
-      - if: runner.os == 'Windows'
-        shell: bash
-        run: printf 'TEMP=%s\nTMP=%s\n' "$RUNNER_TEMP" "$RUNNER_TEMP" >> "$GITHUB_ENV"
       - run: uv pip install --system -e ".[test]"
       # Use a fixed worker count to leave capacity for tests that launch child processes.
       - run: pytest -q -n 3 --dist worksteal --max-worker-restart=0 --durations=15
         env:
           TZ: ${{ matrix.tz }}
+
+  test-windows:
+    name: test (windows-latest, py${{ matrix.python-version }}, part ${{ matrix.part }})
+    runs-on: windows-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.15"]
+        part: [0, 1, 2]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+      # The tests write thousands of small files and SQLite commits. Windows' default temp folder is
+      # on the slow C: drive; the runner's own temp folder is on the work drive, outside the checkout.
+      - shell: bash
+        run: printf 'TEMP=%s\nTMP=%s\n' "$RUNNER_TEMP" "$RUNNER_TEMP" >> "$GITHUB_ENV"
+      - run: uv pip install --system -e ".[test]"
+      - name: Run every third test file
+        run: |
+          $i = 0
+          $files = git ls-files ':(glob)tests/**/test_*.py' | Where-Object { ($i++) % 3 -eq ${{ matrix.part }} }
+          pytest -q -n 3 --dist worksteal --max-worker-restart=0 --durations=15 $files
 
   # The sink layer's SQL against a real server, on the shipped schema (sink_stack/apply.sh, with
   # psql from the runner image); every other job skips these tests. Same image as compose.yaml.
@@ -124,16 +150,17 @@ jobs:
     name: CI required
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    needs: [test, sink-sql, evidence-mcp, lint]
+    needs: [test, test-windows, sink-sql, evidence-mcp, lint]
     if: ${{ always() }}
     steps:
       # main.yml reads the tested commit from this name.
       - name: Require every validation job to pass on ${{ github.sha }}
         env:
           TEST: ${{ needs.test.result }}
+          TEST_WINDOWS: ${{ needs.test-windows.result }}
           SINK_SQL: ${{ needs.sink-sql.result }}
           EVIDENCE_MCP: ${{ needs.evidence-mcp.result }}
           LINT: ${{ needs.lint.result }}
         run: |
-          printf 'test=%s\nsink-sql=%s\nevidence-mcp=%s\nlint=%s\n' "$TEST" "$SINK_SQL" "$EVIDENCE_MCP" "$LINT"
-          test "$TEST" = success && test "$SINK_SQL" = success && test "$EVIDENCE_MCP" = success && test "$LINT" = success
+          printf 'test=%s\ntest-windows=%s\nsink-sql=%s\nevidence-mcp=%s\nlint=%s\n' "$TEST" "$TEST_WINDOWS" "$SINK_SQL" "$EVIDENCE_MCP" "$LINT"
+          test "$TEST" = success && test "$TEST_WINDOWS" = success && test "$SINK_SQL" = success && test "$EVIDENCE_MCP" = success && test "$LINT" = success
