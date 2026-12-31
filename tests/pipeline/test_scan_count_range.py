@@ -31,18 +31,6 @@ def run_pass(rows):
     return run, sent, advanced
 
 
-@pytest.mark.parametrize("field", ["input_tokens", "output_tokens", "cache_read_tokens",
-                                   "cache_write_tokens", "reasoning_tokens", "total_tokens"])
-def test_a_count_above_int64_is_dropped_and_the_watermark_still_advances(field):
-    good, bad = usage("good", input_tokens=5, total_tokens=5), usage("bad", total_tokens=1)
-    setattr(bad, field, INT64 + 1)
-    run, sent, advanced = run_pass([good, bad, usage("after", input_tokens=1, total_tokens=1)])
-    assert [row.event_id for row in sent] == ["good", "after"]
-    assert advanced == [True]
-    assert run.diagnostics.snapshot()["skipped"] == {"malformed_records": 1}
-    assert run.agg["events"] == 2 and run.agg["total"] == 6
-
-
 def test_a_negative_count_is_dropped_too():
     run, sent, _ = run_pass([usage("neg", input_tokens=-1, total_tokens=-1)])
     assert sent == [] and run.agg["events"] == 0

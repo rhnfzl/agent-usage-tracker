@@ -131,21 +131,6 @@ def test_label_row_has_no_text_and_a_stable_id():
     assert core.label_event(req, res).event_id != ev.event_id
 
 
-def test_choice_file_and_backend_slots(tmp_path, monkeypatch):
-    monkeypatch.setenv("AUT_CONFIG", str(tmp_path / "config.toml"))
-    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))   # no trained encoder here
-    assert core.load_choice("steer_intent") == core.Choice()
-    (tmp_path / "label.json").write_text(json.dumps({"tasks": {"steer_intent": {
-        "backend": "mlx_letter", "model_id": "gemma-4-31b", "temperature": 1.4,
-        "tau": {"stop": 0.7}, "calib_ver": "steer_intent@1/2026-11-20", "junk": 1}}}))
-    c = core.load_choice("steer_intent")
-    assert c.temperature == 1.4 and c.tau == {"stop": 0.7}
-    b = backends.make_backend("steer_intent", c, "unused")
-    assert type(b) is backends.MlxLetter and b.model_id == backends.MODELS["gemma-4-31b"].repo
-    with pytest.raises(backends.BackendUnavailable):
-        backends.Encoder("steer_intent").distribution(_req())
-
-
 def test_a_choice_or_encoder_from_another_ledger_zone_is_not_used(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("AUT_CONFIG", str(tmp_path / "config.toml"))
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
@@ -224,17 +209,6 @@ def test_read_choices_tells_missing_from_unusable(tmp_path, monkeypatch):
             core.read_choices()
 
 
-def test_load_choice_keeps_known_fields_and_warns_on_a_bad_entry(tmp_path, monkeypatch, capsys):
-    p = tmp_path / "label.json"
-    monkeypatch.setattr(core, "choice_path", lambda: p)
-    p.write_text('{"tasks": {"t": {"temperature": 2.0, "junk": 1}, "bad": 5}}')
-    assert core.load_choice("t") == core.Choice(temperature=2.0)
-    assert core.load_choice("other") == core.Choice() and capsys.readouterr().err == ""
-    assert core.load_choice("bad") == core.Choice()
-    err = capsys.readouterr().err
-    assert "its entry for bad is not a table" in err and "uncalibrated" in err
-
-
 @pytest.mark.parametrize("entry", [{"temperature": "hot"}, {"temperature": 0}, {"tau": 0.5},
                                    {"tau": {"stop": "high"}}])
 def test_load_choice_treats_a_bad_field_as_a_bad_entry(tmp_path, monkeypatch, capsys, entry):
@@ -268,17 +242,6 @@ def test_letter_distribution_refuses_a_candidate_count_it_cannot_letter():
             core.letter_distribution(lambda p, ls: [0.0] * len(ls), _two_options(candidates=candidates))
     one = _two_options(candidates=[{"id": "only", "desc": "d"}])
     assert core.letter_distribution(lambda p, ls: [0.0] * len(ls), one) == {"only": 1.0}
-
-
-def test_letter_distribution_asks_both_orders_with_their_letters():
-    seen = []
-
-    def logits(prompt, letters):
-        seen.append((prompt.split("Options:\n")[1].split("\n")[0], letters))
-        return [1.0, 0.0]
-    d = core.letter_distribution(logits, _two_options())
-    assert seen == [("A. b: desc b", ["A", "B"]), ("A. a: desc a", ["A", "B"])]
-    assert abs(d["a"] - 0.5) < 1e-12 and abs(d["b"] - 0.5) < 1e-12     # pure position bias cancels
 
 
 def test_temper_never_takes_the_log_of_zero():

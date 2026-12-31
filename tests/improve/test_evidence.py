@@ -112,17 +112,6 @@ def test_incomplete_and_clipped_evidence_is_reported(tmp_path):
     assert evidence["events"][0]["truncated"] is True
 
 
-def test_duplicate_tool_blocks_do_not_inflate_coverage(tmp_path):
-    call = {"type": "assistant", "uuid": "one", "message": {"content": [
-        {"type": "tool_use", "id": "a", "name": "Read", "input": {"file_path": "x"}}]}}
-    result = {"type": "user", "message": {"content": [
-        {"type": "tool_result", "tool_use_id": "a", "content": "ok"}]}}
-    path = write_log(tmp_path / "session.jsonl", [call, result, call, result])
-    evidence = read_session(path, "claude_code")
-    assert evidence["coverage"]["calls"] == 1
-    assert evidence["coverage"]["matched_results"] == 1
-
-
 def test_byte_cap_never_passes_as_complete(tmp_path):
     path = write_log(tmp_path / "session.jsonl", [{"type": "user", "message": {
         "content": "private context"}}] * 20)

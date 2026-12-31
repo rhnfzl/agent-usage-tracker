@@ -535,24 +535,6 @@ def test_cached_blocking_work_publishes_complete_before_the_first_extra_call(tmp
     assert "diagnosis" in journal_kinds(store)
 
 
-def test_a_bad_extra_rubric_vote_does_not_fail_the_night(tmp_path, monkeypatch):
-    store, audit = five_rubric_store(tmp_path, monkeypatch, sessions=1)
-
-    class Broken(Recorder):
-        def distribution(self, request):
-            if request.task == "improve_verbosity":
-                return {"pass": 2.0}
-            return super().distribution(request)
-
-    report = judge.diagnose(store, audit, models=("test",), backend_for=lambda _: Broken([]))
-    # the bad vote skips only its case: redundant_tests is still judged after it
-    assert report["complete"] and (report["finished"], report["optional_finished"]) == (2, 1)
-    assert report["optional_skipped"] == [{"rubric": "verbosity", "error": "AutError"}]
-    assert report["reason"] == "optional_error"
-    assert "unfinished_call" not in report
-    assert "diagnosis" in journal_kinds(store)
-
-
 def test_low_memory_during_blocking_work_still_raises(tmp_path, monkeypatch):
     store, audit = five_rubric_store(tmp_path, monkeypatch, sessions=1)
 

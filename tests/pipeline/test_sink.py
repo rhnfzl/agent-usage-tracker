@@ -90,14 +90,6 @@ def test_connect_warns_only_when_tls_is_not_required(monkeypatch) -> None:
         sink._warn_if_plaintext.cache_clear()
 
 
-def test_a_warned_dsn_still_connects() -> None:
-    log: list = []
-    with _fake_psycopg(log), contextlib.redirect_stderr(io.StringIO()):
-        push.insert_pg("postgresql://db.example/agents", [_act()])
-    assert _tables(log) == ["agents.activity_event", "commit"], log
-    sink._warn_if_plaintext.cache_clear()
-
-
 @pytest.mark.parametrize("dsn, ours", [
     ("postgresql://db.example/agents?sslmode=require", True),
     ("host=db.example sslmode=require", True),

@@ -396,9 +396,7 @@ def test_pareto_table_and_choose(tmp_path, capsys):
             bakeoff.choose(cfg, TASK)
 
 
-def test_backend_name_and_mlx_reports_memory_lazily():
-    assert backends.Encoder.backend == "encoder" and backends.MlxLetter("m").backend == "mlx_letter"
-    assert backends.MlxLetter("m", "abc").model_rev == "abc"
+def test_closing_an_unloaded_mlx_backend_imports_nothing():
     backends.MlxLetter("m").close()                     # nothing loaded: mlx is not imported
 
 

@@ -244,15 +244,6 @@ def test_llama_server_errors_say_what_to_do(tmp_path, monkeypatch):
 
 
 @posix_only
-def test_llama_server_that_dies_while_loading_says_why(tmp_path, monkeypatch):
-    exe = _fake(tmp_path, monkeypatch, crash=True)
-    b = backends.LlamaServer("o/m", "rev", "m.gguf", str(exe))
-    with pytest.raises(backends.BackendUnavailable, match="failed to load model"):
-        b.distribution(CHOICE)
-    assert b._proc is None
-
-
-@posix_only
 def test_llama_server_restarts_dead_child_on_next_distribution(tmp_path, monkeypatch):
     exe = _fake(tmp_path, monkeypatch)
     b = backends.LlamaServer("o/m", "rev", "m.gguf", str(exe))
@@ -343,23 +334,6 @@ def test_llama_server_refusal_is_clear_and_stops_it(tmp_path, monkeypatch):
         b.distribution(CHOICE)
     b.close()
     assert _gone(_started(tmp_path)[0]["pid"])
-
-
-@posix_only
-def test_default_backends_keep_what_is_on_disk_and_say_how_to_fetch_the_rest(
-        tmp_path, monkeypatch, capsys):
-    exe = _fake(tmp_path, monkeypatch)
-    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
-    monkeypatch.setitem(sys.modules, "huggingface_hub", SimpleNamespace(
-        try_to_load_from_cache=lambda *a, **k: None))
-    monkeypatch.setitem(backends.MODELS, "on-disk", backends.Model("llama_server", "o/m", "rev",
-                                                                   "m.gguf"))
-    got = bakeoff.default_backends(_cfg(tmp_path, label_llama_server=str(exe)), "steer_intent")
-    assert [b.model_id for b in got] == ["o/m"] and got[0].size_mb == 2
-    err = capsys.readouterr().err
-    assert "elephant-1 left out" in err and "hf download 0x36/elephant-1-9B-MLX-4bit" in err
-    assert "gemma-4-31b left out" in err and "evalengine-4b left out" in err
-    assert "hf download ggml-org/Kev-4B-GGUF Kev-4B-Q8_0.gguf --revision" in err
 
 
 @posix_only

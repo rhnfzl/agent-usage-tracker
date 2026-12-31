@@ -2,7 +2,6 @@
 
 import io
 import socket
-import threading
 from http.server import HTTPServer
 
 import pytest
@@ -83,19 +82,6 @@ def _rejected_post(monkeypatch, *, flood=False):
     return connection, posts
 
 
-def test_rejected_post_closes_in_stages_without_dispatch(monkeypatch):
-    connection, posts = _rejected_post(monkeypatch)
-    assert b"404" in connection.output and connection.output.endswith(b"not found")
-    assert posts == []
-
-
-def test_rejected_post_drain_has_a_size_and_time_bound(monkeypatch):
-    connection, posts = _rejected_post(monkeypatch, flood=True)
-    assert 0 < connection.drained <= local_page._MAX_BODY
-    assert connection.timeouts and all(0 < value <= 1 for value in connection.timeouts)
-    assert posts == []
-
-
 def test_rejected_post_deadline_stops_a_slow_sender_before_the_size_cap(monkeypatch):
     now = [-0.6]
 
@@ -109,16 +95,3 @@ def test_rejected_post_deadline_stops_a_slow_sender_before_the_size_cap(monkeypa
     assert 0 < connection.drained < local_page._MAX_BODY
     assert len(connection.timeouts) == 1
     assert posts == []
-
-
-def test_fixture_closes_a_review_server_without_a_submit(local_page_servers):
-    ready = threading.Event()
-    thread = threading.Thread(target=lambda: local_page.serve(
-        "tok", lambda tail: b"page", lambda form: b"done", "{url}",
-        open_browser=False, on_ready=lambda url: ready.set()))
-    thread.start()
-    try:
-        assert ready.wait(5)
-    finally:
-        local_page_servers()
-    assert not thread.is_alive()

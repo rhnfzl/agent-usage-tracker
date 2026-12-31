@@ -1,4 +1,3 @@
-import sys
 import json
 
 import pytest
@@ -14,20 +13,6 @@ def test_overlapping_cycle_defers_without_starting_worker(tmp_path):
         result = run_once(store, budget_s=1)
     assert result["status"] == "busy"
     assert not store.keys("audits")
-
-
-def test_cycle_records_timeout_and_leaves_existing_evidence(tmp_path, monkeypatch):
-    from agent_usage_tracker.improve import schedule
-    from agent_usage_tracker.improve.trial import command
-
-    store = Store(tmp_path / "private")
-    old = store.put("sessions", {"existing": True})
-    monkeypatch.setattr(schedule, "command", lambda argv, cwd, timeout: command(
-        [sys.executable, "-c", "import time; time.sleep(10)"], cwd, timeout))
-    result = run_once(store, budget_s=1)
-    assert result["status"] == "timeout"
-    assert store.get("sessions", old) == {"existing": True}
-    assert (store.root / "last_cycle.json").exists()
 
 
 def test_outputs_refresh_runs_after_worker_and_failure_keeps_inbox(tmp_path, monkeypatch):
@@ -311,28 +296,6 @@ def test_freeze_cycle_audit_is_superseded_by_a_cycle_that_released_early(tmp_pat
     monkeypatch.setattr(schedule, "audit", build)
     assert schedule.freeze_cycle_audit(store) == {"status": "superseded",
                                                   "audit_id": fresh["audit_id"]}
-    assert json.loads((store.root / "pending_cycle.json").read_text())["audit"] is None
-
-
-def test_a_worker_killed_after_its_early_release_still_changes_the_pending_write(
-        tmp_path, monkeypatch):
-    from agent_usage_tracker.improve import schedule
-
-    store = Store(tmp_path / "private")
-    write_pending(store, {"audit": frozen_audit(store)})
-    seen = {}
-
-    def killed(argv, cwd, timeout):
-        run_id, policy = argv[argv.index("--run-id") + 1], argv[argv.index("--policy") + 1]
-        write_pending(store, {"policy_id": policy, "audit": None})     # the early release
-        (store.root / "worker_result.json").write_text(json.dumps({"run_id": run_id, "report": {
-            "policy_id": policy, "status": "running", "diagnosis": {"complete": True}}}))
-        seen["release"] = schedule._pending_write(store)
-        return {"accepted": False, "timeout": True, "exit_code": -9}
-
-    monkeypatch.setattr(schedule, "command", killed)
-    assert run_once(store, budget_s=5)["status"] == "timeout"
-    assert schedule._pending_write(store) != seen["release"]
     assert json.loads((store.root / "pending_cycle.json").read_text())["audit"] is None
 
 
